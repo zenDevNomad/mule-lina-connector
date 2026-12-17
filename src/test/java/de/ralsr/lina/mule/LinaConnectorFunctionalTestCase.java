@@ -173,6 +173,18 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
         }
     }
 
+    @Test
+    public void batteriesIncludedRc2StdlibWorksInMule() throws Exception {
+        Event event = flowRunner("stdlib-rc2-flow").run();
+        String json = varString(event, "rawOutput");
+        assertThat(json, containsString("\"cleanName\": \"Ada Lovelace\""));
+        assertThat(json, containsString("\"slug\": \"uber-order-42\""));
+        assertThat(json, containsString("\"maskedCard\": \"************4242\""));
+        assertThat(json, containsString("\"validEmail\": true"));
+        assertThat(json, containsString("\"shipBy\": \"2026-06-08\""));
+        assertThat(json, containsString("\"shipCity\": \"Graz\""));
+    }
+
     private static String varString(Event event, String name) {
         return String.valueOf(event.getVariables().get(name).getValue());
     }

@@ -169,4 +169,25 @@ recurse(50)]]></lina:script>
     </lina:transform>
   </flow>
 
+  <!-- 9. Batteries-included 0.1.0-rc2 stdlib showcase inside Mule 4 -->
+  <flow name="stdlib-rc2-flow">
+    <set-payload value='{"user_name":"  Ada  Lovelace ","card":"4111111111114242","email":"ada@example.org","meta":{"ship_city":"Graz","note":null}}' mimeType="application/json"/>
+    <lina:transform config-ref="lina-wasm-config">
+      <lina:script><![CDATA[%lina 0.1
+output application/json
+import * from lina::util::Values
+import * from lina::util::Validate
+---
+{
+  cleanName: normalizeWhitespace(payload.user_name),
+  slug: slugify("Über Order #42!"),
+  maskedCard: maskLast(payload.card, 4),
+  validEmail: isEmail(payload.email),
+  shipBy: addBusinessDays(|2026-06-05|, 1),
+  meta: mapKeysDeep(removeNulls(payload.meta, true), (k) -> camelize(k))
+}]]></lina:script>
+    </lina:transform>
+    <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
+  </flow>
+
 </mule>
