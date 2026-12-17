@@ -1,0 +1,40 @@
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:lina="http://www.mulesoft.org/schema/mule/lina"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/lina http://www.mulesoft.org/schema/mule/lina/current/mule-lina.xsd">
+
+  <lina:config name="lina-serve-config"
+               backend="SERVE"
+               serveBinary="${lina.test.binary}"
+               servePoolSize="2"
+               fixedClockIso="2026-06-01T12:00:00Z"
+               captureLogsInAttributes="true">
+    <lina:module-paths>
+      <lina:module-path value="lina"/>
+    </lina:module-paths>
+    <lina:serve-module-directories>
+      <lina:serve-module-directory value="${lina.test.moduleDir}"/>
+    </lina:serve-module-directories>
+    <lina:default-properties>
+      <lina:default-property key="app.currency" value="EUR"/>
+      <lina:default-property key="app.taxRate" value="0.20"/>
+      <lina:default-property key="app.serviceName" value="order-api-serve"/>
+    </lina:default-properties>
+  </lina:config>
+
+  <flow name="serve-transform-flow">
+    <set-payload value='{"orderId":"SRV-1","customerId":"C-9","subtotal":50}' mimeType="application/json"/>
+    <lina:transform config-ref="lina-serve-config"
+                    scriptResource="lina/orders.lina"
+                    vars="#[{ region: 'US' }]"
+                    attributes="#[{ headers: { 'x-request-id': 'srv-req-1' } }]">
+      <lina:extra-inputs>
+        <lina:extra-input key="customers" value="#[{ 'C-9': 'Alan Turing' }]"/>
+      </lina:extra-inputs>
+    </lina:transform>
+    <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
+  </flow>
+
+</mule>

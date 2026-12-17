@@ -1,0 +1,2 @@
+%lina 0.1
+export var applyTax = (amount: Number, rate: Number): Number -> round((amount * (1 + rate)) * 100) / 100

@@ -1,0 +1,13 @@
+%lina 0.1
+output application/json
+type Order = {
+  id: String,
+  amount: Number
+}
+input payload: Order
+---
+{
+  ok: true,
+  id: payload.id,
+  amount: payload.amount
+}

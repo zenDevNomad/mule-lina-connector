@@ -1,0 +1,20 @@
+%lina 0.1
+output application/json
+import applyTax from lib::pricing
+import prop from lina::Runtime
+
+var currency = prop("app.currency") default "USD"
+var taxRate = (prop("app.taxRate") default "0") as Number
+var service = prop("app.serviceName") default "unknown"
+var _ = log("processing order", payload.orderId)
+---
+{
+  orderId: payload.orderId,
+  service: service,
+  currency: currency,
+  region: vars.region default "GLOBAL",
+  requestId: attributes.headers."x-request-id" default "none",
+  customerName: customers[payload.customerId] default "Guest",
+  subtotal: payload.subtotal,
+  totalWithTax: applyTax(payload.subtotal, taxRate)
+}

@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.mule.extensions</groupId>
+    <artifactId>mule-modules-parent</artifactId>
+    <version>1.11.7</version>
+  </parent>
+
+  <groupId>de.ralsr.lina</groupId>
+  <artifactId>mule-lina-connector</artifactId>
+  <version>0.1.0</version>
+  <packaging>mule-extension</packaging>
+
+  <name>Lina Connector - Mule 4</name>
+  <description>Mule 4 transformation connector powered by the Lina data transformation language (pure-Java WebAssembly + optional lina serve sidecar pool)</description>
+
+  <licenses>
+    <license>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+    </license>
+  </licenses>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <java.version>17</java.version>
+    <maven.compiler.source>17</maven.compiler.source>
+    <maven.compiler.target>17</maven.compiler.target>
+    <maven.compiler.release>17</maven.compiler.release>
+    <chicory.version>1.7.5</chicory.version>
+    <lina.wasm.file>${project.basedir}/wasm/lina_capi.wasm</lina.wasm.file>
+    <mule.runtime.version>4.9.0</mule.runtime.version>
+    <formatterConfigPath />
+    <surefire.args.base>
+      -Xmx2g
+      --add-opens=java.naming/javax.naming=${surefire.test.unit.open.args.target}
+      --add-opens=java.base/java.util=${surefire.test.unit.open.args.target}
+      --add-opens=java.base/java.util.concurrent=${surefire.test.unit.open.args.target}
+      --add-opens=java.base/java.io=${surefire.test.unit.open.args.target}
+      --add-opens=java.base/java.net=${surefire.test.unit.open.args.target}
+      --add-opens=java.base/java.nio=${surefire.test.unit.open.args.target}
+      --add-opens=java.base/sun.nio.ch=${surefire.test.unit.open.args.target}
+      --add-opens=java.management/javax.management=${surefire.test.unit.open.args.target}
+      --add-opens=java.xml/com.sun.org.apache.xerces.internal.parsers=${surefire.test.unit.open.args.target}
+    </surefire.args.base>
+  </properties>
+
+  <repositories>
+    <repository>
+      <id>central</id>
+      <name>Maven Central</name>
+      <url>https://repo.maven.apache.org/maven2</url>
+    </repository>
+    <repository>
+      <id>mulesoft-releases</id>
+      <name>MuleSoft Public Releases</name>
+      <url>https://repository.mulesoft.org/releases/</url>
+      <layout>default</layout>
+    </repository>
+  </repositories>
+
+  <pluginRepositories>
+    <pluginRepository>
+      <id>mulesoft-releases</id>
+      <name>MuleSoft Public Releases</name>
+      <url>https://repository.mulesoft.org/releases/</url>
+      <layout>default</layout>
+    </pluginRepository>
+  </pluginRepositories>
+
+  <dependencies>
+    <!-- Chicory pure-Java WebAssembly runtime (runs AOT-compiled Lina WASM bytecode with zero native libraries) -->
+    <dependency>
+      <groupId>com.dylibso.chicory</groupId>
+      <artifactId>runtime</artifactId>
+      <version>${chicory.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.dylibso.chicory</groupId>
+      <artifactId>wasi</artifactId>
+      <version>${chicory.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.dylibso.chicory</groupId>
+      <artifactId>annotations</artifactId>
+      <version>${chicory.version}</version>
+      <scope>provided</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!--
+        Translate wasm/lina_capi.wasm into JVM bytecode at Maven build time.
+        Produces de.ralsr.lina.wasm.internal.LinaCapiModule so the Mule plugin JAR
+        is 100% pure Java 17 bytecode with no native binaries and no runtime codegen.
+      -->
+      <plugin>
+        <groupId>com.dylibso.chicory</groupId>
+        <artifactId>chicory-compiler-maven-plugin</artifactId>
+        <version>${chicory.version}</version>
+        <executions>
+          <execution>
+            <id>compile-lina-wasm</id>
+            <phase>generate-sources</phase>
+            <goals>
+              <goal>compile</goal>
+            </goals>
+            <configuration>
+              <wasmFile>${lina.wasm.file}</wasmFile>
+              <name>de.ralsr.lina.wasm.internal.LinaCapiModule</name>
+              <interpreterFallback>WARN</interpreterFallback>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <configuration>
+          <source>17</source>
+          <target>17</target>
+          <release>17</release>
+          <parameters>true</parameters>
+        </configuration>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <dependencies>
+          <dependency>
+            <groupId>org.apache.maven.surefire</groupId>
+            <artifactId>surefire-junit47</artifactId>
+            <version>3.5.4</version>
+          </dependency>
+        </dependencies>
+      </plugin>
+    </plugins>
+  </build>
+</project>

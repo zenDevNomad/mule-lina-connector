@@ -1,0 +1,113 @@
+package de.ralsr.lina.mule.api;
+
+import java.util.List;
+import org.mule.runtime.extension.api.annotation.param.Optional;
+import org.mule.runtime.extension.api.annotation.param.Parameter;
+import org.mule.runtime.extension.api.annotation.param.display.DisplayName;
+import org.mule.runtime.extension.api.annotation.param.display.Example;
+import org.mule.runtime.extension.api.annotation.param.display.Placement;
+import org.mule.runtime.extension.api.annotation.param.display.Summary;
+
+/**
+ * Settings for the optional native {@code lina serve} worker pool backend.
+ * Ignored when {@code backend="WASM"}.
+ */
+public class LinaServeOptions {
+
+    public static final String TAB = "Serve Backend";
+
+    @Parameter
+    @Optional(defaultValue = "lina")
+    @DisplayName("Lina Binary Path")
+    @Summary("Executable name on PATH or absolute path to the native 'lina' binary.")
+    @Example("/usr/local/bin/lina")
+    @Placement(tab = TAB, order = 1)
+    private String serveBinary = "lina";
+
+    @Parameter
+    @Optional(defaultValue = "2")
+    @DisplayName("Worker Pool Size")
+    @Summary("Number of pooled native 'lina serve' worker processes.")
+    @Example("4")
+    @Placement(tab = TAB, order = 2)
+    private int servePoolSize = 2;
+
+    @Parameter
+    @Optional(defaultValue = "30000")
+    @DisplayName("Worker Request Timeout (ms)")
+    @Summary("Hard timeout before an unresponsive 'lina serve' worker is killed and replaced.")
+    @Example("30000")
+    @Placement(tab = TAB, order = 3)
+    private long serveRequestTimeoutMs = 30000L;
+
+    @Parameter
+    @Optional(defaultValue = "30000")
+    @DisplayName("Worker Borrow Timeout (ms)")
+    @Summary("Maximum time a flow thread waits for an idle worker process (0 = wait indefinitely).")
+    @Example("30000")
+    @Placement(tab = TAB, order = 4)
+    private long serveBorrowTimeoutMs = 30000L;
+
+    @Parameter
+    @Optional(defaultValue = "1")
+    @DisplayName("Worker Crash Retries")
+    @Summary("Number of times a request is retried on a fresh worker if the worker crashes.")
+    @Example("1")
+    @Placement(tab = TAB, order = 5)
+    private int serveRetries = 1;
+
+    @Parameter
+    @Optional
+    @DisplayName("Native Module Directories")
+    @Summary("Filesystem directories passed via --path to 'lina serve' workers for module imports.")
+    @Placement(tab = TAB, order = 6)
+    private List<String> serveModuleDirectories;
+
+    public String getServeBinary() {
+        return serveBinary;
+    }
+
+    public void setServeBinary(String serveBinary) {
+        this.serveBinary = serveBinary;
+    }
+
+    public int getServePoolSize() {
+        return servePoolSize;
+    }
+
+    public void setServePoolSize(int servePoolSize) {
+        this.servePoolSize = servePoolSize;
+    }
+
+    public long getServeRequestTimeoutMs() {
+        return serveRequestTimeoutMs;
+    }
+
+    public void setServeRequestTimeoutMs(long serveRequestTimeoutMs) {
+        this.serveRequestTimeoutMs = serveRequestTimeoutMs;
+    }
+
+    public long getServeBorrowTimeoutMs() {
+        return serveBorrowTimeoutMs;
+    }
+
+    public void setServeBorrowTimeoutMs(long serveBorrowTimeoutMs) {
+        this.serveBorrowTimeoutMs = serveBorrowTimeoutMs;
+    }
+
+    public int getServeRetries() {
+        return serveRetries;
+    }
+
+    public void setServeRetries(int serveRetries) {
+        this.serveRetries = serveRetries;
+    }
+
+    public List<String> getServeModuleDirectories() {
+        return serveModuleDirectories;
+    }
+
+    public void setServeModuleDirectories(List<String> serveModuleDirectories) {
+        this.serveModuleDirectories = serveModuleDirectories;
+    }
+}
