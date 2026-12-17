@@ -490,7 +490,7 @@ public class LinaConfiguration implements Initialisable, Disposable {
     void requireWasmForStreaming() {
         if (backend != LinaBackendType.WASM) {
             throw new ModuleException(
-                    "stream-transform requires backend=\"WASM\" (true streaming is provided by the in-process WebAssembly runtime).",
+                    "Streaming transformations require backend=\"WASM\" (constant-memory streaming is provided by the in-process WebAssembly runtime).",
                     LinaErrorType.BACKEND);
         }
     }

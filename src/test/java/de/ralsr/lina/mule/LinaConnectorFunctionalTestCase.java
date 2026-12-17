@@ -131,6 +131,19 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
     }
 
     @Test
+    public void streamingWorksWithDeferredOutputAndStreamingAttribute() throws Exception {
+        Event deferredEvent = flowRunner("stream-deferred-flow").run();
+        assertThat(varString(deferredEvent, "rawOutput"), containsString("\"amount\": 75"));
+        LinaMetadata deferredMeta = (LinaMetadata) deferredEvent.getVariables().get("streamMeta").getValue();
+        assertThat(deferredMeta.isStreamed(), is(true));
+
+        Event attrEvent = flowRunner("stream-attribute-flow").run();
+        assertThat(varString(attrEvent, "rawOutput"), containsString("\"amount\": 80"));
+        LinaMetadata attrMeta = (LinaMetadata) attrEvent.getVariables().get("streamMeta").getValue();
+        assertThat(attrMeta.isStreamed(), is(true));
+    }
+
+    @Test
     public void checkValidationPassesAndFailsWithTypedErrors() throws Exception {
         Event validEvent = flowRunner("check-valid-flow").run();
         LinaValidationResult valid = (LinaValidationResult) validEvent.getMessage().getPayload().getValue();
@@ -173,7 +186,7 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
     }
 
     @Test
-    public void batteriesIncludedRc2StdlibWorksInMule() throws Exception {
+    public void rc2StdlibWorksInMule() throws Exception {
         Event event = flowRunner("stdlib-rc2-flow").run();
         String json = varString(event, "rawOutput");
         assertThat(json, containsString("\"cleanName\": \"Ada Lovelace\""));

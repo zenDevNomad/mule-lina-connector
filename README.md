@@ -1,6 +1,6 @@
 # Lina Connector for MuleSoft
 
-Run [Lina](https://lina-lang.up.railway.app/) data transformations natively inside **Mule Runtime**, **Anypoint Studio**, and **Anypoint Code Builder (ACB)** — with zero native dependencies out of the box.
+Run [Lina](https://lina.ralsr.de/) data transformations natively inside **Mule Runtime**, **Anypoint Studio**, and **Anypoint Code Builder (ACB)** — with zero native dependencies out of the box.
 
 ## Highlights
 
@@ -13,10 +13,9 @@ Run [Lina](https://lina-lang.up.railway.app/) data transformations natively insi
   - **First-class external `.lina` files** (`scriptResource="lina/orders.lina"`): in **Anypoint Code Builder (VS Code)**, install the Lina VS Code extension (`lina-lsp`) for full autocomplete, live diagnostics, type hover, go-to-definition, and formatting.
   - **Per-call output format override**: reuse one `.lina` script and emit `application/json`, `application/csv`, `application/xml`, or `application/yaml` via `outputMediaType`.
   - **Mule properties & logging**: bridges `<configuration-properties>` into `lina::Runtime::prop(...)`, preserves Mule MIME types, unwraps `CursorStreamProvider` streams for chaining, and routes Lina `log(...)` calls to SLF4J.
-- **Three focused operations**:
-  1. `<lina:transform>` — inline script or `.lina` file transformation.
-  2. `<lina:stream-transform>` — constant-memory streaming `InputStream -> InputStream` pipeline over JSON arrays, NDJSON, CSV, or XML.
-  3. `<lina:check>` — validate payloads against typed Lina contracts (`input payload: Order`) or run compile-only script checks.
+- **Two focused operations**:
+  1. `<lina:transform>` — inline script or `.lina` file transformation, with automatic constant-memory streaming (`InputStream -> InputStream`) over JSON arrays, NDJSON, CSV, or XML when the script declares `streaming=true` / `deferred=true` or when `streaming="true"` is set.
+  2. `<lina:check>` — validate payloads against typed Lina contracts (`input payload: Order`) or run compile-only script checks.
 - **Typed Mule error handling**: maps Lina diagnostics with full caret-rendered source context to `LINA:SYNTAX`, `LINA:COMPILATION`, `LINA:TYPE_ERROR`, `LINA:FORMAT_ERROR`, `LINA:TIMEOUT`, `LINA:LIMIT_EXCEEDED`, `LINA:RUNTIME`, and `LINA:BACKEND`.
 
 ---
@@ -46,7 +45,7 @@ Add the dependency to any Mule application's `pom.xml`:
 </dependency>
 ```
 
-Refresh dependencies in **Anypoint Studio** or **Anypoint Code Builder** and the **Lina** module (with its icon and 3 operations) appears directly in your Mule Palette.
+Refresh dependencies in **Anypoint Studio** or **Anypoint Code Builder** and the **Lina** module (with its icon, `Transform`, and `Check / Validate` operations) appears directly in your Mule Palette.
 
 ---
 
@@ -99,11 +98,22 @@ To store a transformation result in a flow variable without modifying `payload`,
 </lina:transform>
 ```
 
-### 4. Constant-Memory Streaming (`<lina:stream-transform>`)
+### 4. Constant-Memory Streaming
+
+Just like DataWeave, streaming uses the regular `<lina:transform>` operation — set `streaming=true` on `input payload` or `deferred=true` on `output` in your script (or enable `streaming="true"` on `<lina:transform>` under **Advanced**):
 
 ```xml
-<lina:stream-transform config-ref="Lina_Config"
-                       scriptResource="lina/stream-filter.lina"/>
+<lina:transform config-ref="Lina_Config"
+                scriptResource="lina/stream-filter.lina"/>
+```
+
+```lina
+%lina 0.1
+input payload application/json streaming=true
+output application/json
+---
+(payload filter (item) -> item.amount >= 50)
+  map (item) -> { id: item.id, doubled: item.amount * 2 }
 ```
 
 ### 5. Contract Validation (`<lina:check>`)

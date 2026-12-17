@@ -47,8 +47,9 @@ import org.slf4j.LoggerFactory;
  * Operations exposed by the Mule 4 Lina connector:
  *
  * <ul>
- *   <li>{@link #transform} — inline script or classpath {@code .lina} file transformation</li>
- *   <li>{@link #streamTransform} — constant-memory streaming {@code InputStream -> InputStream} transformation</li>
+ *   <li>{@link #transform} — inline script or classpath {@code .lina} file transformation,
+ *       with automatic constant-memory streaming when the script declares {@code streaming=true}
+ *       or {@code deferred=true} (or when {@code streaming="true"} is set on the operation)</li>
  *   <li>{@link #check} — payload validation and static script checking</li>
  * </ul>
  *
@@ -65,10 +66,15 @@ public class LinaOperations {
      * Transforms the Mule payload (with {@code attributes}, {@code vars}, and
      * Mule configuration properties automatically available) using an inline
      * Lina script or a classpath {@code .lina} file.
+     *
+     * <p>When the script declares {@code streaming=true} on {@code input payload}
+     * or {@code deferred=true} on {@code output}, or when {@code streaming=true}
+     * is set on the operation, runs through Lina's constant-memory streaming
+     * pipeline ({@code InputStream -> InputStream}) on the WASM backend.
      */
     @org.mule.runtime.extension.api.annotation.param.MediaType(value = ANY, strict = false)
     @DisplayName("Transform")
-    @Summary("Run a Lina transformation (inline script or .lina file) with payload, attributes, vars, and Mule properties automatically available. To store the result in a variable without replacing payload, set Mule's Target Variable (Advanced -> Target); Mule 4's Java SDK allows one output per operation, so return an object into target='computed' to compute multiple values in one step.")
+    @Summary("Run a Lina transformation (inline script or .lina file) with payload, attributes, vars, and Mule properties automatically available. Streams in constant memory when the script sets streaming=true / deferred=true or when Streaming is enabled. To store the result in a variable without replacing payload, set Mule's Target Variable (Advanced -> Target).")
     @Throws(LinaErrorProvider.class)
     public Result<InputStream, LinaMetadata> transform(
             @Config LinaConfiguration config,
@@ -97,24 +103,31 @@ public class LinaOperations {
             @Placement(tab = "Inputs", order = 1)
             TypedValue<Object> payload,
 
+            @Optional
+            @DisplayName("Input Media Type Override")
+            @Summary("Optional explicit input media type for payload (e.g. application/json, application/csv, application/x-ndjson) when Mule's payload does not declare one.")
+            @Example("application/csv")
+            @Placement(tab = "Inputs", order = 2)
+            String inputMediaType,
+
             @Optional(defaultValue = "#[attributes]")
             @DisplayName("Attributes")
             @Summary("Value bound to 'attributes' in the Lina script (defaults to Mule's current #[attributes]).")
             @Example("#[attributes]")
-            @Placement(tab = "Inputs", order = 2)
+            @Placement(tab = "Inputs", order = 3)
             TypedValue<Object> attributes,
 
             @Optional(defaultValue = "#[vars]")
             @DisplayName("Variables")
             @Summary("Map of flow variables bound to 'vars' in the Lina script (defaults to Mule's current #[vars]). Override with a subset map if you only want to pass specific variables.")
             @Example("#[vars]")
-            @Placement(tab = "Inputs", order = 3)
+            @Placement(tab = "Inputs", order = 4)
             TypedValue<Object> vars,
 
             @Optional
             @DisplayName("Properties")
             @Summary("Optional per-call properties exposed to lina::Runtime::prop(name), overriding Mule configuration properties and config defaults.")
-            @Placement(tab = "Inputs", order = 4)
+            @Placement(tab = "Inputs", order = 5)
             Map<String, String> properties,
 
             @Optional
@@ -124,16 +137,22 @@ public class LinaOperations {
             @Placement(tab = Placement.ADVANCED_TAB, order = 1)
             String outputMediaType,
 
+            @Optional(defaultValue = "false")
+            @DisplayName("Streaming")
+            @Summary("Force constant-memory streaming over large JSON arrays, NDJSON, CSV, or XML payloads (WASM backend). Streaming is also enabled automatically when the script declares 'streaming=true' on input payload or 'deferred=true' on output.")
+            @Placement(tab = Placement.ADVANCED_TAB, order = 2)
+            boolean streaming,
+
             @Optional
             @DisplayName("Timeout Override (ms)")
             @Summary("Optional per-operation execution timeout in milliseconds.")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 2)
+            @Placement(tab = Placement.ADVANCED_TAB, order = 3)
             Long timeoutMs,
 
             @Optional
             @DisplayName("Max Memory Override (bytes)")
             @Summary("Optional per-operation heap memory limit in bytes (WASM backend).")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 3)
+            @Placement(tab = Placement.ADVANCED_TAB, order = 4)
             Long maxMemoryBytes) {
 
         long startNanos = System.nanoTime();
@@ -144,11 +163,27 @@ public class LinaOperations {
                 ? new ArrayList<>()
                 : null;
 
+        boolean useStreaming = streaming || prepared.requestsStreaming();
+        if (useStreaming) {
+            return executeStreaming(
+                    config,
+                    prepared,
+                    payload,
+                    inputMediaType,
+                    attributes,
+                    vars,
+                    properties,
+                    timeoutMs,
+                    maxMemoryBytes,
+                    capturedLogs,
+                    startNanos);
+        }
+
         try {
             if (config.getBackend() == LinaBackendType.WASM) {
                 LinaScript compiled = config.getOrCompileWasm(prepared, timeoutMs, maxMemoryBytes);
                 Map<String, LinaInput> inputs = buildInputs(
-                        payload, attributes, vars, declaredInputMediaTypes(compiled), true);
+                        payload, inputMediaType, attributes, vars, declaredInputMediaTypes(compiled), true);
                 LinaRunOptions runOptions = config.buildWasmRunOptions(
                         prepared.scriptName(), properties, timeoutMs, maxMemoryBytes, capturedLogs);
                 LinaResult result = compiled.run(inputs, runOptions);
@@ -175,7 +210,7 @@ public class LinaOperations {
             } else {
                 ServeScript compiled = config.getOrCompileServe(prepared);
                 Map<String, LinaInput> inputs = buildInputs(
-                        payload, attributes, vars, declaredServeInputMediaTypes(compiled), false);
+                        payload, inputMediaType, attributes, vars, declaredServeInputMediaTypes(compiled), false);
                 ServeRunOptions runOptions = config.buildServeRunOptions(properties, timeoutMs);
                 ServeResult result = config.getServePool().run(compiled, inputs, runOptions);
 
@@ -205,92 +240,20 @@ public class LinaOperations {
         }
     }
 
-    /**
-     * Constant-memory streaming transformation ({@code InputStream -> InputStream})
-     * using Lina's streaming pipeline engine over JSON arrays, NDJSON, CSV, or XML.
-     */
-    @org.mule.runtime.extension.api.annotation.param.MediaType(value = ANY, strict = false)
-    @DisplayName("Stream Transform")
-    @Summary("Run a constant-memory streaming Lina transformation over large JSON, NDJSON, CSV, or XML streams (WASM backend).")
-    @Throws(LinaErrorProvider.class)
-    public Result<InputStream, LinaMetadata> streamTransform(
-            @Config LinaConfiguration config,
-
-            @Optional
-            @Text
-            @Expression(NOT_SUPPORTED)
-            @DisplayName("Lina Script")
-            @Summary("Inline streaming-capable Lina script (e.g. map/filter/reduce pipeline over payload).")
-            @Placement(order = 1)
-            String script,
-
-            @Optional
-            @Path(type = PathModel.Type.FILE, location = PathModel.Location.EMBEDDED, acceptedFileExtensions = "lina")
-            @DisplayName("Script Resource (.lina)")
-            @Summary("Classpath path to a streaming .lina script file.")
-            @Example("lina/stream-orders.lina")
-            @Placement(order = 2)
-            String scriptResource,
-
-            @Optional(defaultValue = "#[payload]")
-            @Content(primary = true)
-            @DisplayName("Payload Stream")
-            @Summary("Streaming input payload (InputStream, byte[], or String; defaults to Mule's current payload).")
-            @Placement(tab = "Inputs", order = 1)
+    private Result<InputStream, LinaMetadata> executeStreaming(
+            LinaConfiguration config,
+            LinaScriptPreparer.PreparedScript prepared,
             TypedValue<Object> payload,
-
-            @Optional
-            @DisplayName("Input Media Type Override")
-            @Summary("Explicit input media type (e.g. application/json, application/csv, application/x-ndjson) if Mule's payload does not declare one.")
-            @Example("application/csv")
-            @Placement(tab = "Inputs", order = 2)
             String inputMediaType,
-
-            @Optional(defaultValue = "#[attributes]")
-            @DisplayName("Attributes")
-            @Summary("Value bound to 'attributes' in the Lina script (defaults to #[attributes]).")
-            @Placement(tab = "Inputs", order = 3)
             TypedValue<Object> attributes,
-
-            @Optional(defaultValue = "#[vars]")
-            @DisplayName("Variables")
-            @Summary("Flow variables bound to 'vars' in the Lina script (defaults to #[vars]).")
-            @Placement(tab = "Inputs", order = 4)
             TypedValue<Object> vars,
-
-            @Optional
-            @DisplayName("Properties")
-            @Summary("Optional per-call properties exposed to lina::Runtime::prop(name).")
-            @Placement(tab = "Inputs", order = 5)
             Map<String, String> properties,
-
-            @Optional
-            @DisplayName("Output Media Type Override")
-            @Summary("Optional output media type overriding the script's output directive.")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 1)
-            String outputMediaType,
-
-            @Optional
-            @DisplayName("Timeout Override (ms)")
-            @Summary("Optional execution timeout in milliseconds.")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 2)
             Long timeoutMs,
-
-            @Optional
-            @DisplayName("Max Memory Override (bytes)")
-            @Summary("Optional heap memory limit in bytes.")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 3)
-            Long maxMemoryBytes) {
+            Long maxMemoryBytes,
+            List<String> capturedLogs,
+            long startNanos) {
 
         config.requireWasmForStreaming();
-        long startNanos = System.nanoTime();
-        LinaScriptPreparer.PreparedScript prepared = LinaScriptPreparer.prepare(
-                script, scriptResource, outputMediaType, config.getLanguageOptions());
-
-        List<String> capturedLogs = config.getLanguageOptions().isCaptureLogsInAttributes()
-                ? new ArrayList<>()
-                : null;
-
         LinaMuleBridge.ThresholdOutputStream buffer =
                 new LinaMuleBridge.ThresholdOutputStream(STREAM_SPILL_THRESHOLD_BYTES);
 
@@ -309,8 +272,6 @@ public class LinaOperations {
                         LinaMuleBridge.toLinaInput("vars", vars, declared.get("vars"), true));
             }
 
-            InputStream payloadStream = toInputStream(payload);
-
             String effectiveInputMime = (inputMediaType != null && !inputMediaType.isBlank())
                     ? inputMediaType.trim()
                     : LinaMuleBridge.resolveStructuredMediaType(
@@ -320,7 +281,10 @@ public class LinaOperations {
             LinaRunOptions runOptions = config.buildWasmRunOptions(
                     prepared.scriptName(), properties, timeoutMs, maxMemoryBytes, capturedLogs);
 
-            LinaRunInfo runInfo = compiled.run(otherInputs, payloadStream, effectiveInputMime, buffer, runOptions);
+            LinaRunInfo runInfo;
+            try (InputStream payloadStream = toInputStream(payload)) {
+                runInfo = compiled.run(otherInputs, payloadStream, effectiveInputMime, buffer, runOptions);
+            }
             InputStream outputStream = buffer.toInputStream();
             long elapsedMs = elapsedMs(startNanos);
 
@@ -484,9 +448,24 @@ public class LinaOperations {
             TypedValue<Object> vars,
             Map<String, String> declaredMediaTypes,
             boolean allowNativeValues) {
+        return buildInputs(payload, null, attributes, vars, declaredMediaTypes, allowNativeValues);
+    }
+
+    private static Map<String, LinaInput> buildInputs(
+            TypedValue<Object> payload,
+            String inputMediaTypeOverride,
+            TypedValue<Object> attributes,
+            TypedValue<Object> vars,
+            Map<String, String> declaredMediaTypes,
+            boolean allowNativeValues) {
         Map<String, LinaInput> inputs = new LinkedHashMap<>();
         inputs.put("payload",
-                LinaMuleBridge.toLinaInput("payload", payload, declaredMediaTypes.get("payload"), allowNativeValues));
+                LinaMuleBridge.toLinaInput(
+                        "payload",
+                        payload,
+                        inputMediaTypeOverride,
+                        declaredMediaTypes.get("payload"),
+                        allowNativeValues));
         if (attributes != null && attributes.getValue() != null) {
             inputs.put("attributes",
                     LinaMuleBridge.toLinaInput("attributes", attributes, declaredMediaTypes.get("attributes"), allowNativeValues));

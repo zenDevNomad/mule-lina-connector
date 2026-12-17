@@ -1,4 +1,5 @@
 %lina 0.1
+input payload application/json streaming=true
 output application/json
 ---
 (payload filter (item) -> item.amount >= 50)

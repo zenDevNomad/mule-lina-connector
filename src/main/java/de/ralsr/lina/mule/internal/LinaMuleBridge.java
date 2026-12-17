@@ -68,27 +68,45 @@ final class LinaMuleBridge {
             TypedValue<?> typedValue,
             String declaredMediaType,
             boolean allowNativeValues) {
+        return toLinaInput(inputName, typedValue, null, declaredMediaType, allowNativeValues);
+    }
+
+    static LinaInput toLinaInput(
+            String inputName,
+            TypedValue<?> typedValue,
+            String inputMediaTypeOverride,
+            String declaredMediaType,
+            boolean allowNativeValues) {
         if (typedValue == null || typedValue.getValue() == null) {
             return allowNativeValues ? LinaInput.value(null) : LinaInput.json("null");
         }
-        return toLinaInput(inputName, typedValue.getValue(), typedValue.getDataType(), declaredMediaType, allowNativeValues);
+        return toLinaInput(
+                inputName,
+                typedValue.getValue(),
+                typedValue.getDataType(),
+                inputMediaTypeOverride,
+                declaredMediaType,
+                allowNativeValues);
     }
 
     static LinaInput toLinaInput(
             String inputName,
             Object rawValue,
             DataType dataType,
+            String inputMediaTypeOverride,
             String declaredMediaType,
             boolean allowNativeValues) {
         if (rawValue instanceof TypedValue<?> nested) {
-            return toLinaInput(inputName, nested, declaredMediaType, allowNativeValues);
+            return toLinaInput(inputName, nested, inputMediaTypeOverride, declaredMediaType, allowNativeValues);
         }
         if (rawValue == null) {
             return allowNativeValues ? LinaInput.value(null) : LinaInput.json("null");
         }
 
         MediaType muleMediaType = dataType != null ? dataType.getMediaType() : null;
-        String effectiveMime = resolveStructuredMediaType(muleMediaType, declaredMediaType);
+        String effectiveMime = (inputMediaTypeOverride != null && !inputMediaTypeOverride.isBlank())
+                ? inputMediaTypeOverride.trim()
+                : resolveStructuredMediaType(muleMediaType, declaredMediaType);
 
         if (rawValue instanceof CursorStreamProvider provider) {
             try (InputStream stream = provider.openCursor()) {
