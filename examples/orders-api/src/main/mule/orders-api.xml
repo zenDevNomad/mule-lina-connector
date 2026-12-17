@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:lina="http://www.mulesoft.org/schema/mule/lina"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/lina http://www.mulesoft.org/schema/mule/lina/current/mule-lina.xsd">
+
+  <configuration-properties file="app.properties" doc:name="Configuration properties"/>
+
+  <http:listener-config name="HTTP_Listener_config" doc:name="HTTP Listener config">
+    <http:listener-connection host="0.0.0.0" port="8081"/>
+  </http:listener-config>
+
+  <lina:config name="Lina_Config" doc:name="Lina Config"/>
+
+  <flow name="process-orders-flow">
+    <http:listener doc:name="Listener" config-ref="HTTP_Listener_config" path="/orders"/>
+    <lina:check doc:name="Validate Order" config-ref="Lina_Config" scriptResource="lina/validate-order.lina"/>
+    <lina:transform doc:name="Transform Order" config-ref="Lina_Config">
+      <lina:script><![CDATA[%lina 0.1
+output application/json
+import applyTax from modules::pricing
+import prop from lina::Runtime
+var rate = (prop("app.taxRate") default "0.20") as Number
+---
+{
+  orderId: payload.orderId,
+  customer: mapKeysDeep(payload.customer, (k) -> camelize(k)),
+  totalWithTax: applyTax(payload.subtotal, rate)
+}]]></lina:script>
+    </lina:transform>
+    <logger level="INFO" doc:name="Logger" message="Transformed order #[payload.orderId]"/>
+  </flow>
+
+</mule>

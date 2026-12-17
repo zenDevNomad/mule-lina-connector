@@ -1,0 +1,5 @@
+%lina 0.1
+input payload: { orderId: String, subtotal: Number, customer: Object }
+output application/json
+---
+{ ok: true }
