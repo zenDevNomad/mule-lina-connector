@@ -73,8 +73,8 @@ public class LinaConfiguration implements Initialisable, Disposable {
     @Parameter
     @Optional
     @DisplayName("Module Classpath Prefixes")
-    @Summary("Classpath prefixes searched for Lina module imports (e.g. 'lina', 'modules'). Defaults to ['lina', ''].")
-    @Example("lina")
+    @Summary("Optional classpath subfolders searched for Lina module imports. Defaults to the classpath root (src/main/resources) first — matching DataWeave — with 'lina/' as fallback.")
+    @Example("modules")
     @Placement(order = 2)
     private List<String> modulePaths;
 
@@ -262,8 +262,9 @@ public class LinaConfiguration implements Initialisable, Disposable {
                 }
             }
         } else {
-            result.add("lina");
+            // Default to classpath root (src/main/resources) first — matching DataWeave — with 'lina/' fallback.
             result.add("");
+            result.add("lina");
         }
         return result;
     }

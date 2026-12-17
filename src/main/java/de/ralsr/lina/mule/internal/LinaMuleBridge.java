@@ -5,6 +5,7 @@ import de.ralsr.lina.LinaInput;
 import de.ralsr.lina.LinaLogLevel;
 import de.ralsr.lina.LinaLogger;
 import de.ralsr.lina.mule.api.LinaErrorType;
+import de.ralsr.lina.serve.Json;
 import de.ralsr.lina.serve.LinaServeWorkerException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -50,6 +51,7 @@ final class LinaMuleBridge {
 
     private static final Logger SCRIPT_LOGGER = LoggerFactory.getLogger("de.ralsr.lina.script");
     private static final int MAX_BEAN_DEPTH = 16;
+    private static final int MAX_NESTED_STREAM_BYTES = 2 * 1024 * 1024; // 2 MiB cap for repeatable streams inside vars
 
     private LinaMuleBridge() {}
 
@@ -290,14 +292,25 @@ final class LinaMuleBridge {
      * and JSON serialization preserve structurally.
      */
     static Object normalizeJavaObject(Object value, int depth, IdentityHashMap<Object, Boolean> seen) {
+        MediaType typedMediaType = null;
         while (value instanceof Optional<?> opt) {
             value = opt.orElse(null);
         }
         if (value instanceof TypedValue<?> tv) {
+            if (tv.getDataType() != null) {
+                typedMediaType = tv.getDataType().getMediaType();
+            }
             value = tv.getValue();
         }
         if (value == null || depth > MAX_BEAN_DEPTH) {
             return value == null ? null : String.valueOf(value);
+        }
+        if (value instanceof CursorStreamProvider provider) {
+            return readRepeatableStreamValue(provider, typedMediaType);
+        }
+        if (value instanceof InputStream) {
+            // Never drain non-repeatable InputStreams sitting in unrelated Mule vars
+            return null;
         }
         if (value instanceof Boolean
                 || value instanceof Number
@@ -382,6 +395,28 @@ final class LinaMuleBridge {
             }
         }
         return map;
+    }
+
+    private static Object readRepeatableStreamValue(CursorStreamProvider provider, MediaType mediaType) {
+        try (InputStream stream = provider.openCursor()) {
+            byte[] bytes = stream.readNBytes(MAX_NESTED_STREAM_BYTES + 1);
+            if (bytes.length > MAX_NESTED_STREAM_BYTES) {
+                return null;
+            }
+            String text = new String(bytes, StandardCharsets.UTF_8);
+            boolean isJson = mediaType != null
+                    && "json".equalsIgnoreCase(mediaType.getSubType());
+            if (isJson || "application/json".equals(sniffMediaType(bytes))) {
+                try {
+                    return Json.parse(text);
+                } catch (Json.ParseException ignored) {
+                    return text;
+                }
+            }
+            return text;
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
     }
 
     private static byte[] readAllBytes(String inputName, InputStream stream) {

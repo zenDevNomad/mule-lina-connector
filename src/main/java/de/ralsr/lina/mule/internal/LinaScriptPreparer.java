@@ -62,33 +62,6 @@ final class LinaScriptPreparer {
         return new PreparedScript(prepared, scriptName, cacheKey);
     }
 
-    /**
-     * Resolves a target script value from {@code transform-variables}: values
-     * starting with {@code classpath:} load a {@code .lina} resource; all other
-     * values are treated as inline Lina scripts.
-     */
-    static PreparedScript prepareTarget(
-            String targetName,
-            String scriptOrClasspath,
-            String outputMediaTypeOverride,
-            LinaLanguageOptions languageOptions) {
-        if (scriptOrClasspath == null || scriptOrClasspath.isBlank()) {
-            throw new ModuleException(
-                    "Target '" + targetName + "' has an empty Lina script.",
-                    LinaErrorType.BACKEND);
-        }
-        String trimmed = scriptOrClasspath.trim();
-        if (trimmed.startsWith("classpath:")) {
-            String resource = normalizeResourcePath(trimmed.substring("classpath:".length()));
-            String rawSource = loadClasspathResource(resource);
-            String prepared = applyDirectives(rawSource, outputMediaTypeOverride, languageOptions);
-            return new PreparedScript(prepared, resource, resource + "\u0000" + prepared);
-        }
-        String name = targetName + ".lina";
-        String prepared = applyDirectives(scriptOrClasspath, outputMediaTypeOverride, languageOptions);
-        return new PreparedScript(prepared, name, name + "\u0000" + prepared);
-    }
-
     static String applyDirectives(
             String rawSource,
             String outputMediaTypeOverride,

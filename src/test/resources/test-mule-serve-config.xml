@@ -11,10 +11,8 @@
                servePoolSize="2"
                fixedClockIso="2026-06-01T12:00:00Z"
                captureLogsInAttributes="true">
-    <lina:module-paths>
-      <lina:module-path value="lina"/>
-    </lina:module-paths>
     <lina:serve-module-directories>
+      <lina:serve-module-directory value="${lina.test.resourcesDir}"/>
       <lina:serve-module-directory value="${lina.test.moduleDir}"/>
     </lina:serve-module-directories>
     <lina:default-properties>
@@ -25,15 +23,12 @@
   </lina:config>
 
   <flow name="serve-transform-flow">
+    <set-variable variableName="region" value="US"/>
+    <set-variable variableName="customers" value="#[{ 'C-9': 'Alan Turing' }]"/>
     <set-payload value='{"orderId":"SRV-1","customerId":"C-9","subtotal":50}' mimeType="application/json"/>
     <lina:transform config-ref="lina-serve-config"
                     scriptResource="lina/orders.lina"
-                    vars="#[{ region: 'US' }]"
-                    attributes="#[{ headers: { 'x-request-id': 'srv-req-1' } }]">
-      <lina:extra-inputs>
-        <lina:extra-input key="customers" value="#[{ 'C-9': 'Alan Turing' }]"/>
-      </lina:extra-inputs>
-    </lina:transform>
+                    attributes="#[{ headers: { 'x-request-id': 'srv-req-1' } }]"/>
     <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
   </flow>
 

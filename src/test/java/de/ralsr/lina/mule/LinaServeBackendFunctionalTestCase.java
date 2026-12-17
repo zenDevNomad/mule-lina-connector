@@ -29,7 +29,9 @@ public class LinaServeBackendFunctionalTestCase extends MuleArtifactFunctionalTe
         System.setProperty("lina.test.binary", resolvedBinary);
         URL linaDir = LinaServeBackendFunctionalTestCase.class.getClassLoader().getResource("lina");
         if (linaDir != null) {
-            System.setProperty("lina.test.moduleDir", new File(linaDir.toURI()).getAbsolutePath());
+            File linaFile = new File(linaDir.toURI());
+            System.setProperty("lina.test.moduleDir", linaFile.getAbsolutePath());
+            System.setProperty("lina.test.resourcesDir", linaFile.getParentFile().getAbsolutePath());
         }
     }
 

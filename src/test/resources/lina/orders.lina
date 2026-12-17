@@ -1,6 +1,7 @@
 %lina 0.1
 output application/json
 import applyTax from lib::pricing
+import applyDiscount from modules::discount
 import prop from lina::Runtime
 
 var currency = prop("app.currency") default "USD"
@@ -14,7 +15,8 @@ var _ = log("processing order", payload.orderId)
   currency: currency,
   region: vars.region default "GLOBAL",
   requestId: attributes.headers."x-request-id" default "none",
-  customerName: customers[payload.customerId] default "Guest",
+  customerName: vars.customers[payload.customerId] default "Guest",
   subtotal: payload.subtotal,
+  discounted: applyDiscount(payload.subtotal, 0.10),
   totalWithTax: applyTax(payload.subtotal, taxRate)
 }

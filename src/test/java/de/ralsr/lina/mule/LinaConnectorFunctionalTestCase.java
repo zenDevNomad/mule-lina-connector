@@ -60,7 +60,7 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
     }
 
     @Test
-    public void externalScriptWithModuleVarsAttributesExtraInputsAndMuleProperties() throws Exception {
+    public void externalScriptWithDefaultModulesVarsAttributesAndMuleProperties() throws Exception {
         Event event = flowRunner("external-script-and-module-flow").run();
         Message message = event.getMessage();
 
@@ -71,6 +71,7 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
         assertThat(json, containsString("\"region\": \"DACH\""));
         assertThat(json, containsString("\"requestId\": \"req-123\""));
         assertThat(json, containsString("\"customerName\": \"Grace Hopper\""));
+        assertThat(json, containsString("\"discounted\": 90"));
         assertThat(json, containsString("\"totalWithTax\": 120"));
 
         LinaMetadata meta = (LinaMetadata) message.getAttributes().getValue();
@@ -95,20 +96,18 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    public void multiTargetTransformVariables() throws Exception {
-        Event event = flowRunner("transform-variables-flow").run();
-        Message message = event.getMessage();
+    public void targetVariableKeepsPayloadIntactAndBridgesDownstream() throws Exception {
+        Event event = flowRunner("target-variable-flow").run();
 
-        Map<String, Object> result = (Map<String, Object>) message.getPayload().getValue();
-        assertThat(result.get("greeting"), equalTo("Hello, Lina"));
-        assertThat(((Number) result.get("total")).intValue(), is(60));
-        Map<String, Object> stats = (Map<String, Object>) result.get("stats");
-        assertThat(((Number) stats.get("count")).intValue(), is(3));
-        assertThat(((Number) stats.get("max")).intValue(), is(30));
+        // Original payload stayed untouched after <lina:transform target="computed">
+        assertThat(varString(event, "originalPayload"), containsString("\"name\":\"Lina\""));
+        assertThat(varString(event, "dwGreeting"), equalTo("Hello, Lina"));
+        assertThat(varString(event, "dwMax"), equalTo("30"));
 
-        LinaMetadata meta = (LinaMetadata) message.getAttributes().getValue();
-        assertThat(meta.getBackend(), is("WASM"));
+        // Downstream <lina:transform> read vars.computed.* directly
+        String downstream = varString(event, "downstreamOutput");
+        assertThat(downstream, containsString("\"fromVar\": \"Hello, Lina\""));
+        assertThat(downstream, containsString("\"doubledTotal\": 120"));
     }
 
     @Test

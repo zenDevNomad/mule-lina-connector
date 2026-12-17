@@ -17,14 +17,14 @@ import java.util.Map;
  * {@code null}. {@link #write} accepts the same types, any {@code Number},
  * and {@code Map} and {@code Iterable} in general.
  */
-final class Json {
+public final class Json {
     private Json() {}
 
     /** Deeper documents are rejected, so a hostile frame cannot overflow the stack. */
     private static final int MAX_DEPTH = 512;
 
     /** Thrown for text that is not one JSON value. */
-    static final class ParseException extends Exception {
+    public static final class ParseException extends Exception {
         private static final long serialVersionUID = 1L;
 
         ParseException(String message, int position) {
@@ -32,7 +32,7 @@ final class Json {
         }
     }
 
-    static Object parse(String text) throws ParseException {
+    public static Object parse(String text) throws ParseException {
         Parser parser = new Parser(text);
         parser.skipSpace();
         Object value = parser.value(0);

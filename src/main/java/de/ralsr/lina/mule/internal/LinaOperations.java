@@ -25,12 +25,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.mule.runtime.api.meta.model.display.PathModel;
-import org.mule.runtime.api.metadata.MediaType;
 import org.mule.runtime.api.metadata.TypedValue;
 import org.mule.runtime.api.streaming.bytes.CursorStreamProvider;
 import org.mule.runtime.extension.api.annotation.Expression;
 import org.mule.runtime.extension.api.annotation.error.Throws;
-import org.mule.runtime.extension.api.annotation.metadata.OutputResolver;
 import org.mule.runtime.extension.api.annotation.param.Config;
 import org.mule.runtime.extension.api.annotation.param.Content;
 import org.mule.runtime.extension.api.annotation.param.Optional;
@@ -49,11 +47,14 @@ import org.slf4j.LoggerFactory;
  * Operations exposed by the Mule 4 Lina connector:
  *
  * <ul>
- *   <li>{@link #transform} — drop-in transformation component (inline script or classpath {@code .lina} file)</li>
- *   <li>{@link #transformVariables} — multi-target transformation returning a map of named outputs in one step</li>
+ *   <li>{@link #transform} — inline script or classpath {@code .lina} file transformation</li>
  *   <li>{@link #streamTransform} — constant-memory streaming {@code InputStream -> InputStream} transformation</li>
  *   <li>{@link #check} — payload validation and static script checking</li>
  * </ul>
+ *
+ * <p>Because Mule 4's Java Extension SDK limits third-party operations to a single
+ * return value, storing results into flow variables (without modifying {@code payload})
+ * uses Mule's standard {@code target} attribute (Advanced &rarr; Target Variable).
  */
 public class LinaOperations {
 
@@ -61,13 +62,13 @@ public class LinaOperations {
     private static final int STREAM_SPILL_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MiB
 
     /**
-     * Transforms the Mule payload (with optional attributes, flow variables,
-     * and additional named inputs) using an inline Lina script or a classpath
-     * {@code .lina} file.
+     * Transforms the Mule payload (with {@code attributes}, {@code vars}, and
+     * Mule configuration properties automatically available) using an inline
+     * Lina script or a classpath {@code .lina} file.
      */
     @org.mule.runtime.extension.api.annotation.param.MediaType(value = ANY, strict = false)
     @DisplayName("Transform")
-    @Summary("Run a Lina transformation (inline script or .lina classpath file) against the Mule payload, attributes, and variables.")
+    @Summary("Run a Lina transformation (inline script or .lina file) with payload, attributes, vars, and Mule properties automatically available. To store the result in a variable without replacing payload, set Mule's Target Variable (Advanced -> Target); Mule 4's Java SDK allows one output per operation, so return an object into target='computed' to compute multiple values in one step.")
     @Throws(LinaErrorProvider.class)
     public Result<InputStream, LinaMetadata> transform(
             @Config LinaConfiguration config,
@@ -96,30 +97,24 @@ public class LinaOperations {
             @Placement(tab = "Inputs", order = 1)
             TypedValue<Object> payload,
 
-            @Optional
+            @Optional(defaultValue = "#[attributes]")
             @DisplayName("Attributes")
-            @Summary("Optional value bound to 'attributes' in the Lina script (e.g. #[attributes]).")
+            @Summary("Value bound to 'attributes' in the Lina script (defaults to Mule's current #[attributes]).")
             @Example("#[attributes]")
             @Placement(tab = "Inputs", order = 2)
             TypedValue<Object> attributes,
 
-            @Optional
+            @Optional(defaultValue = "#[vars]")
             @DisplayName("Variables")
-            @Summary("Optional map of flow variables bound to 'vars' in the Lina script (e.g. #[vars]).")
+            @Summary("Map of flow variables bound to 'vars' in the Lina script (defaults to Mule's current #[vars]). Override with a subset map if you only want to pass specific variables.")
             @Example("#[vars]")
             @Placement(tab = "Inputs", order = 3)
             TypedValue<Object> vars,
 
             @Optional
-            @DisplayName("Additional Inputs")
-            @Summary("Extra named inputs bound directly by key name in the Lina script (e.g. { customers: vars.customers }).")
-            @Placement(tab = "Inputs", order = 4)
-            Map<String, Object> extraInputs,
-
-            @Optional
             @DisplayName("Properties")
-            @Summary("Per-call properties exposed to lina::Runtime::prop(name), overriding config defaults.")
-            @Placement(tab = "Inputs", order = 5)
+            @Summary("Optional per-call properties exposed to lina::Runtime::prop(name), overriding Mule configuration properties and config defaults.")
+            @Placement(tab = "Inputs", order = 4)
             Map<String, String> properties,
 
             @Optional
@@ -153,7 +148,7 @@ public class LinaOperations {
             if (config.getBackend() == LinaBackendType.WASM) {
                 LinaScript compiled = config.getOrCompileWasm(prepared, timeoutMs, maxMemoryBytes);
                 Map<String, LinaInput> inputs = buildInputs(
-                        payload, attributes, vars, extraInputs, declaredInputMediaTypes(compiled), true);
+                        payload, attributes, vars, declaredInputMediaTypes(compiled), true);
                 LinaRunOptions runOptions = config.buildWasmRunOptions(
                         prepared.scriptName(), properties, timeoutMs, maxMemoryBytes, capturedLogs);
                 LinaResult result = compiled.run(inputs, runOptions);
@@ -180,7 +175,7 @@ public class LinaOperations {
             } else {
                 ServeScript compiled = config.getOrCompileServe(prepared);
                 Map<String, LinaInput> inputs = buildInputs(
-                        payload, attributes, vars, extraInputs, declaredServeInputMediaTypes(compiled), false);
+                        payload, attributes, vars, declaredServeInputMediaTypes(compiled), false);
                 ServeRunOptions runOptions = config.buildServeRunOptions(properties, timeoutMs);
                 ServeResult result = config.getServePool().run(compiled, inputs, runOptions);
 
@@ -205,129 +200,6 @@ public class LinaOperations {
                         .attributes(metadata)
                         .build();
             }
-        } catch (Throwable error) {
-            throw LinaMuleBridge.toModuleException(error);
-        }
-    }
-
-    /**
-     * Multi-target transform: evaluates multiple named Lina scripts against the
-     * same Mule inputs in a single operation and returns a map of results.
-     */
-    @org.mule.runtime.extension.api.annotation.param.MediaType(value = "application/java", strict = false)
-    @OutputResolver(output = LinaTargetsOutputResolver.class)
-    @DisplayName("Transform Multiple Targets")
-    @Summary("Evaluate multiple named Lina scripts (inline or classpath:path.lina) against the same inputs in one step, returning a Map keyed by target name.")
-    @Throws(LinaErrorProvider.class)
-    public Result<Map<String, Object>, LinaMetadata> transformVariables(
-            @Config LinaConfiguration config,
-
-            @DisplayName("Target Scripts")
-            @Summary("Map of target name -> inline Lina script or 'classpath:path/to/file.lina'.")
-            @Placement(order = 1)
-            Map<String, String> targets,
-
-            @Optional(defaultValue = "#[payload]")
-            @Content(primary = true)
-            @DisplayName("Payload")
-            @Summary("Input value bound to 'payload' for every target script.")
-            @Placement(tab = "Inputs", order = 1)
-            TypedValue<Object> payload,
-
-            @Optional
-            @DisplayName("Attributes")
-            @Summary("Optional value bound to 'attributes' for every target script.")
-            @Placement(tab = "Inputs", order = 2)
-            TypedValue<Object> attributes,
-
-            @Optional
-            @DisplayName("Variables")
-            @Summary("Optional flow variables bound to 'vars' for every target script.")
-            @Placement(tab = "Inputs", order = 3)
-            TypedValue<Object> vars,
-
-            @Optional
-            @DisplayName("Additional Inputs")
-            @Summary("Extra named inputs bound directly by key name for every target script.")
-            @Placement(tab = "Inputs", order = 4)
-            Map<String, Object> extraInputs,
-
-            @Optional
-            @DisplayName("Properties")
-            @Summary("Per-call properties exposed to lina::Runtime::prop(name).")
-            @Placement(tab = "Inputs", order = 5)
-            Map<String, String> properties,
-
-            @Optional(defaultValue = "true")
-            @DisplayName("Evaluate Targets as Java Values")
-            @Summary("When true (WASM backend), each target is returned as native Java Maps/Lists/primitives so downstream expressions can access #[payload.targetName.field] directly. When false, returns formatted text strings.")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 1)
-            boolean evaluateAsJavaValues,
-
-            @Optional
-            @DisplayName("Timeout Override (ms)")
-            @Summary("Optional timeout per target script in milliseconds.")
-            @Placement(tab = Placement.ADVANCED_TAB, order = 2)
-            Long timeoutMs) {
-
-        if (targets == null || targets.isEmpty()) {
-            throw new ModuleException("At least one target script must be provided in 'targets'.", LinaErrorType.BACKEND);
-        }
-
-        long startNanos = System.nanoTime();
-        List<String> capturedLogs = config.getLanguageOptions().isCaptureLogsInAttributes()
-                ? new ArrayList<>()
-                : null;
-        Map<String, Object> outputs = new LinkedHashMap<>(targets.size());
-        long totalBytes = 0L;
-
-        try {
-            for (Map.Entry<String, String> entry : targets.entrySet()) {
-                String targetName = entry.getKey();
-                LinaScriptPreparer.PreparedScript prepared = LinaScriptPreparer.prepareTarget(
-                        targetName, entry.getValue(), null, config.getLanguageOptions());
-
-                if (config.getBackend() == LinaBackendType.WASM) {
-                    LinaScript compiled = config.getOrCompileWasm(prepared, timeoutMs, null);
-                    Map<String, LinaInput> inputs = buildInputs(
-                            payload, attributes, vars, extraInputs, declaredInputMediaTypes(compiled), true);
-                    LinaRunOptions runOptions = config.buildWasmRunOptions(
-                            prepared.scriptName(), properties, timeoutMs, null, capturedLogs);
-
-                    if (evaluateAsJavaValues) {
-                        Object value = compiled.evaluate(inputs, runOptions);
-                        outputs.put(targetName, value);
-                    } else {
-                        LinaResult result = compiled.run(inputs, runOptions);
-                        totalBytes += result.bytes().length;
-                        outputs.put(targetName, result.text());
-                    }
-                } else {
-                    ServeScript compiled = config.getOrCompileServe(prepared);
-                    Map<String, LinaInput> inputs = buildInputs(
-                            payload, attributes, vars, extraInputs, declaredServeInputMediaTypes(compiled), false);
-                    ServeRunOptions runOptions = config.buildServeRunOptions(properties, timeoutMs);
-                    ServeResult result = config.getServePool().run(compiled, inputs, runOptions);
-                    forwardServeLogs(prepared.scriptName(), result.logs(), capturedLogs);
-                    totalBytes += result.bytes().length;
-                    outputs.put(targetName, result.text());
-                }
-            }
-
-            LinaMetadata metadata = new LinaMetadata(
-                    "application/java",
-                    elapsedMs(startNanos),
-                    "targets[" + String.join(",", targets.keySet()) + "]",
-                    config.getBackend().name(),
-                    false,
-                    totalBytes,
-                    capturedLogs);
-
-            return Result.<Map<String, Object>, LinaMetadata>builder()
-                    .output(outputs)
-                    .mediaType(MediaType.APPLICATION_JAVA)
-                    .attributes(metadata)
-                    .build();
         } catch (Throwable error) {
             throw LinaMuleBridge.toModuleException(error);
         }
@@ -374,28 +246,22 @@ public class LinaOperations {
             @Placement(tab = "Inputs", order = 2)
             String inputMediaType,
 
-            @Optional
+            @Optional(defaultValue = "#[attributes]")
             @DisplayName("Attributes")
-            @Summary("Optional value bound to 'attributes' in the Lina script.")
+            @Summary("Value bound to 'attributes' in the Lina script (defaults to #[attributes]).")
             @Placement(tab = "Inputs", order = 3)
             TypedValue<Object> attributes,
 
-            @Optional
+            @Optional(defaultValue = "#[vars]")
             @DisplayName("Variables")
-            @Summary("Optional flow variables bound to 'vars' in the Lina script.")
+            @Summary("Flow variables bound to 'vars' in the Lina script (defaults to #[vars]).")
             @Placement(tab = "Inputs", order = 4)
             TypedValue<Object> vars,
 
             @Optional
-            @DisplayName("Additional Inputs")
-            @Summary("Extra named inputs bound directly by key name in the Lina script.")
-            @Placement(tab = "Inputs", order = 5)
-            Map<String, Object> extraInputs,
-
-            @Optional
             @DisplayName("Properties")
-            @Summary("Per-call properties exposed to lina::Runtime::prop(name).")
-            @Placement(tab = "Inputs", order = 6)
+            @Summary("Optional per-call properties exposed to lina::Runtime::prop(name).")
+            @Placement(tab = "Inputs", order = 5)
             Map<String, String> properties,
 
             @Optional
@@ -441,15 +307,6 @@ public class LinaOperations {
             if (vars != null && vars.getValue() != null) {
                 otherInputs.put("vars",
                         LinaMuleBridge.toLinaInput("vars", vars, declared.get("vars"), true));
-            }
-            if (extraInputs != null) {
-                for (Map.Entry<String, Object> entry : extraInputs.entrySet()) {
-                    if ("payload".equals(entry.getKey())) {
-                        continue;
-                    }
-                    otherInputs.put(entry.getKey(),
-                            LinaMuleBridge.toLinaInput(entry.getKey(), entry.getValue(), null, declared.get(entry.getKey()), true));
-                }
             }
 
             InputStream payloadStream = toInputStream(payload);
@@ -497,7 +354,7 @@ public class LinaOperations {
      */
     @org.mule.runtime.extension.api.annotation.param.MediaType(value = "application/java", strict = false)
     @DisplayName("Check / Validate")
-    @Summary("Validate a payload against a Lina script or type contract, or statically check a script.")
+    @Summary("Validate a payload against a Lina script or type contract, or statically check a script. Set Target Variable (Advanced -> Target) if you want to keep payload intact when failOnError=false.")
     @Throws(LinaErrorProvider.class)
     public LinaValidationResult check(
             @Config LinaConfiguration config,
@@ -524,28 +381,22 @@ public class LinaOperations {
             @Placement(tab = "Inputs", order = 1)
             TypedValue<Object> payload,
 
-            @Optional
+            @Optional(defaultValue = "#[attributes]")
             @DisplayName("Attributes")
-            @Summary("Optional value bound to 'attributes'.")
+            @Summary("Value bound to 'attributes' (defaults to #[attributes]).")
             @Placement(tab = "Inputs", order = 2)
             TypedValue<Object> attributes,
 
-            @Optional
+            @Optional(defaultValue = "#[vars]")
             @DisplayName("Variables")
-            @Summary("Optional flow variables bound to 'vars'.")
+            @Summary("Flow variables bound to 'vars' (defaults to #[vars]).")
             @Placement(tab = "Inputs", order = 3)
             TypedValue<Object> vars,
 
             @Optional
-            @DisplayName("Additional Inputs")
-            @Summary("Extra named inputs bound directly by key name.")
-            @Placement(tab = "Inputs", order = 4)
-            Map<String, Object> extraInputs,
-
-            @Optional
             @DisplayName("Properties")
-            @Summary("Per-call properties exposed to lina::Runtime::prop(name).")
-            @Placement(tab = "Inputs", order = 5)
+            @Summary("Optional per-call properties exposed to lina::Runtime::prop(name).")
+            @Placement(tab = "Inputs", order = 4)
             Map<String, String> properties,
 
             @Optional(defaultValue = "false")
@@ -577,7 +428,7 @@ public class LinaOperations {
 
                 if (!compileOnly) {
                     Map<String, LinaInput> inputs = buildInputs(
-                            payload, attributes, vars, extraInputs, declaredInputMediaTypes(compiled), true);
+                            payload, attributes, vars, declaredInputMediaTypes(compiled), true);
                     LinaRunOptions runOptions = config.buildWasmRunOptions(
                             prepared.scriptName(), properties, timeoutMs, null, null);
                     compiled.run(inputs, runOptions);
@@ -597,7 +448,7 @@ public class LinaOperations {
 
                 if (!compileOnly) {
                     Map<String, LinaInput> inputs = buildInputs(
-                            payload, attributes, vars, extraInputs, declaredServeInputMediaTypes(compiled), false);
+                            payload, attributes, vars, declaredServeInputMediaTypes(compiled), false);
                     ServeRunOptions runOptions = config.buildServeRunOptions(properties, timeoutMs);
                     config.getServePool().run(compiled, inputs, runOptions);
                 }
@@ -631,7 +482,6 @@ public class LinaOperations {
             TypedValue<Object> payload,
             TypedValue<Object> attributes,
             TypedValue<Object> vars,
-            Map<String, Object> extraInputs,
             Map<String, String> declaredMediaTypes,
             boolean allowNativeValues) {
         Map<String, LinaInput> inputs = new LinkedHashMap<>();
@@ -644,14 +494,6 @@ public class LinaOperations {
         if (vars != null && vars.getValue() != null) {
             inputs.put("vars",
                     LinaMuleBridge.toLinaInput("vars", vars, declaredMediaTypes.get("vars"), allowNativeValues));
-        }
-        if (extraInputs != null) {
-            for (Map.Entry<String, Object> entry : extraInputs.entrySet()) {
-                if (entry.getKey() != null) {
-                    inputs.put(entry.getKey(), LinaMuleBridge.toLinaInput(
-                            entry.getKey(), entry.getValue(), null, declaredMediaTypes.get(entry.getKey()), allowNativeValues));
-                }
-            }
         }
         return inputs;
     }
