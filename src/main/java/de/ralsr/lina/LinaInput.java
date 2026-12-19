@@ -35,25 +35,6 @@ public final class LinaInput {
         return of(json, "application/json");
     }
 
-    /**
-     * A Java object as a native value, without a data format: maps,
-     * collections, strings, numbers, booleans, {@code null}, byte arrays and
-     * {@code java.time} values keep their Lina types. See {@link LinaValues}
-     * for the mapping. A media type the script declares for the input does
-     * not apply.
-     *
-     * @throws IllegalArgumentException when the object refers to itself or
-     *     nests too deeply
-     */
-    public static LinaInput value(Object value) {
-        return new LinaInput(LinaValues.encode(value), LinaValues.MEDIA_TYPE);
-    }
-
-    /** Whether this input is a native value ({@link #value(Object)}). */
-    public boolean isValue() {
-        return LinaValues.MEDIA_TYPE.equals(mediaType);
-    }
-
     public byte[] bytes() {
         return bytes;
     }

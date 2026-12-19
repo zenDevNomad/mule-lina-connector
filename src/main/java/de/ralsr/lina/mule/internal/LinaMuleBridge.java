@@ -2,8 +2,6 @@ package de.ralsr.lina.mule.internal;
 
 import de.ralsr.lina.LinaException;
 import de.ralsr.lina.LinaInput;
-import de.ralsr.lina.LinaLogLevel;
-import de.ralsr.lina.LinaLogger;
 import de.ralsr.lina.mule.api.LinaErrorType;
 import de.ralsr.lina.serve.Json;
 import de.ralsr.lina.serve.LinaServeWorkerException;
@@ -15,16 +13,15 @@ import java.io.OutputStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.nio.ByteBuffer;
-import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.IdentityHashMap;
@@ -39,8 +36,6 @@ import org.mule.runtime.api.metadata.MediaType;
 import org.mule.runtime.api.metadata.TypedValue;
 import org.mule.runtime.api.streaming.bytes.CursorStreamProvider;
 import org.mule.runtime.extension.api.exception.ModuleException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Translates Mule {@link TypedValue} inputs, JavaBeans/Attributes, media types,
@@ -49,7 +44,6 @@ import org.slf4j.LoggerFactory;
  */
 final class LinaMuleBridge {
 
-    private static final Logger SCRIPT_LOGGER = LoggerFactory.getLogger("de.ralsr.lina.script");
     private static final int MAX_BEAN_DEPTH = 16;
     private static final int MAX_NESTED_STREAM_BYTES = 2 * 1024 * 1024; // 2 MiB cap for repeatable streams inside vars
 
@@ -57,36 +51,28 @@ final class LinaMuleBridge {
 
     /**
      * Converts a Mule {@link TypedValue} into a {@link LinaInput}.
-     *
-     * @param inputName name of the input binding ({@code payload}, {@code attributes}, etc.)
-     * @param typedValue Mule typed value (may be null)
-     * @param declaredMediaType media type declared in the script's {@code input} directive, or null
-     * @param allowNativeValues true for in-process WASM, false for {@code lina serve} (which requires formatted bytes)
      */
     static LinaInput toLinaInput(
             String inputName,
             TypedValue<?> typedValue,
-            String declaredMediaType,
-            boolean allowNativeValues) {
-        return toLinaInput(inputName, typedValue, null, declaredMediaType, allowNativeValues);
+            String declaredMediaType) {
+        return toLinaInput(inputName, typedValue, null, declaredMediaType);
     }
 
     static LinaInput toLinaInput(
             String inputName,
             TypedValue<?> typedValue,
             String inputMediaTypeOverride,
-            String declaredMediaType,
-            boolean allowNativeValues) {
+            String declaredMediaType) {
         if (typedValue == null || typedValue.getValue() == null) {
-            return allowNativeValues ? LinaInput.value(null) : LinaInput.json("null");
+            return LinaInput.json("null");
         }
         return toLinaInput(
                 inputName,
                 typedValue.getValue(),
                 typedValue.getDataType(),
                 inputMediaTypeOverride,
-                declaredMediaType,
-                allowNativeValues);
+                declaredMediaType);
     }
 
     static LinaInput toLinaInput(
@@ -94,24 +80,23 @@ final class LinaMuleBridge {
             Object rawValue,
             DataType dataType,
             String inputMediaTypeOverride,
-            String declaredMediaType,
-            boolean allowNativeValues) {
+            String declaredMediaType) {
         if (rawValue instanceof TypedValue<?> nested) {
-            return toLinaInput(inputName, nested, inputMediaTypeOverride, declaredMediaType, allowNativeValues);
+            return toLinaInput(inputName, nested, inputMediaTypeOverride, declaredMediaType);
         }
         if (rawValue == null) {
-            return allowNativeValues ? LinaInput.value(null) : LinaInput.json("null");
+            return LinaInput.json("null");
         }
 
         MediaType muleMediaType = dataType != null ? dataType.getMediaType() : null;
         String effectiveMime = (inputMediaTypeOverride != null && !inputMediaTypeOverride.isBlank())
                 ? inputMediaTypeOverride.trim()
-                : resolveStructuredMediaType(muleMediaType, declaredMediaType);
+                : resolveStructuredMediaType(muleMediaType);
 
         if (rawValue instanceof CursorStreamProvider provider) {
             try (InputStream stream = provider.openCursor()) {
                 byte[] bytes = readAllBytes(inputName, stream);
-                return buildByteInput(bytes, effectiveMime, declaredMediaType, allowNativeValues);
+                return buildByteInput(bytes, effectiveMime, declaredMediaType);
             } catch (IOException e) {
                 throw new ModuleException(
                         "Failed to read CursorStreamProvider for '" + inputName + "': " + e.getMessage(),
@@ -121,10 +106,10 @@ final class LinaMuleBridge {
         }
         if (rawValue instanceof InputStream stream) {
             byte[] bytes = readAllBytes(inputName, stream);
-            return buildByteInput(bytes, effectiveMime, declaredMediaType, allowNativeValues);
+            return buildByteInput(bytes, effectiveMime, declaredMediaType);
         }
         if (rawValue instanceof byte[] bytes) {
-            return buildByteInput(bytes, effectiveMime, declaredMediaType, allowNativeValues);
+            return buildByteInput(bytes, effectiveMime, declaredMediaType);
         }
         if (rawValue instanceof CharSequence chars) {
             String text = chars.toString();
@@ -134,42 +119,35 @@ final class LinaMuleBridge {
             if (declaredMediaType != null && !declaredMediaType.isBlank()) {
                 return LinaInput.of(text, null);
             }
-            return allowNativeValues ? LinaInput.value(text) : LinaInput.json(toJson(text));
+            return LinaInput.json(Json.write(text));
         }
 
         Object normalized = normalizeJavaObject(rawValue, 0, new IdentityHashMap<>());
-        if (allowNativeValues) {
-            return LinaInput.value(normalized);
-        }
-        return LinaInput.json(toJson(normalized));
+        return LinaInput.json(Json.write(normalized));
     }
 
     private static LinaInput buildByteInput(
             byte[] bytes,
             String effectiveMime,
-            String declaredMediaType,
-            boolean allowNativeValues) {
+            String declaredMediaType) {
         if (effectiveMime != null) {
             return LinaInput.of(bytes, effectiveMime);
         }
         if (declaredMediaType != null && !declaredMediaType.isBlank()) {
             return LinaInput.of(bytes, null);
         }
-        // Heuristic fallback if Mule didn't attach a structured MIME type on a byte stream
         String sniffed = sniffMediaType(bytes);
         if (sniffed != null) {
             return LinaInput.of(bytes, sniffed);
         }
-        return allowNativeValues
-                ? LinaInput.value(bytes)
-                : LinaInput.of(bytes, "application/octet-stream");
+        return LinaInput.of(bytes, "application/octet-stream");
     }
 
     /**
      * Resolves a structured Mule media type string suitable for Lina, or null
      * if Mule says {@code application/java} / {@code *&#47;*}.
      */
-    static String resolveStructuredMediaType(MediaType muleMediaType, String declaredMediaType) {
+    static String resolveStructuredMediaType(MediaType muleMediaType) {
         if (muleMediaType == null) {
             return null;
         }
@@ -205,44 +183,6 @@ final class LinaMuleBridge {
                 return MediaType.ANY;
             }
         }
-    }
-
-    static Charset charsetOf(String mediaType) {
-        if (mediaType != null) {
-            for (String param : mediaType.split(";")) {
-                String[] pair = param.trim().split("=", 2);
-                if (pair.length == 2 && "charset".equalsIgnoreCase(pair[0].trim())) {
-                    try {
-                        return Charset.forName(pair[1].trim().replace("\"", ""));
-                    } catch (RuntimeException ignored) {
-                        break;
-                    }
-                }
-            }
-        }
-        return StandardCharsets.UTF_8;
-    }
-
-    /**
-     * Builds a {@link LinaLogger} that routes script {@code log(...)} calls to
-     * Mule's SLF4J logger and optionally records them for {@code LinaMetadata}.
-     */
-    static LinaLogger createLogger(String scriptName, List<String> capturedLogs) {
-        return (level, prefix, text) -> {
-            String formatted = (prefix == null || prefix.isEmpty()) ? text : prefix + " - " + text;
-            if (capturedLogs != null) {
-                capturedLogs.add("[" + level + "] " + formatted);
-            }
-            if (level == LinaLogLevel.ERROR) {
-                SCRIPT_LOGGER.error("[{}] {}", scriptName, formatted);
-            } else if (level == LinaLogLevel.WARN) {
-                SCRIPT_LOGGER.warn("[{}] {}", scriptName, formatted);
-            } else if (level == LinaLogLevel.DEBUG) {
-                SCRIPT_LOGGER.debug("[{}] {}", scriptName, formatted);
-            } else {
-                SCRIPT_LOGGER.info("[{}] {}", scriptName, formatted);
-            }
-        };
     }
 
     /**
@@ -283,9 +223,6 @@ final class LinaMuleBridge {
         if (code.startsWith("LP") || "syntax".equals(kind)) {
             return LinaErrorType.SYNTAX;
         }
-        if (code.startsWith("LF") || "format".equals(kind)) {
-            return LinaErrorType.FORMAT_ERROR;
-        }
         if ("LR001".equals(code) || "LR002".equals(code) || "LC017".equals(code) || "LI006".equals(code)
                 || detail.contains("type mismatch")
                 || detail.contains("expected type")
@@ -294,6 +231,9 @@ final class LinaMuleBridge {
                 || detail.contains("type assertion")
                 || detail.contains("does not match type")) {
             return LinaErrorType.TYPE_ERROR;
+        }
+        if (code.startsWith("LF") || "format".equals(kind)) {
+            return LinaErrorType.FORMAT_ERROR;
         }
         if (code.startsWith("LC") || "compile".equals(kind)) {
             return LinaErrorType.COMPILATION;
@@ -306,8 +246,7 @@ final class LinaMuleBridge {
 
     /**
      * Normalizes arbitrary Java objects (including Mule {@code Attributes}
-     * objects and JavaBeans) into Maps/Lists/primitives that {@code LinaValues}
-     * and JSON serialization preserve structurally.
+     * objects and JavaBeans) into JSON-compatible values.
      */
     static Object normalizeJavaObject(Object value, int depth, IdentityHashMap<Object, Boolean> seen) {
         MediaType typedMediaType = null;
@@ -320,23 +259,31 @@ final class LinaMuleBridge {
             }
             value = tv.getValue();
         }
-        if (value == null || depth > MAX_BEAN_DEPTH) {
-            return value == null ? null : String.valueOf(value);
+        if (value == null) {
+            return null;
+        }
+        if (depth > MAX_BEAN_DEPTH) {
+            throw new ModuleException("Java input exceeds the nesting limit of " + MAX_BEAN_DEPTH,
+                    LinaErrorType.LIMIT_EXCEEDED);
         }
         if (value instanceof CursorStreamProvider provider) {
             return readRepeatableStreamValue(provider, typedMediaType);
         }
         if (value instanceof InputStream) {
-            // Never drain non-repeatable InputStreams sitting in unrelated Mule vars
-            return null;
+            throw new ModuleException("A nested input stream must be repeatable to read it as a variable",
+                    LinaErrorType.FORMAT_ERROR);
+        }
+        if (value instanceof byte[] bytes) {
+            return Base64.getEncoder().encodeToString(bytes);
+        }
+        if (value instanceof ByteBuffer buffer) {
+            return StandardCharsets.US_ASCII.decode(Base64.getEncoder().encode(buffer.duplicate())).toString();
         }
         if (value instanceof Boolean
                 || value instanceof Number
                 || value instanceof CharSequence
                 || value instanceof Character
                 || value instanceof Enum<?>
-                || value instanceof byte[]
-                || value instanceof ByteBuffer
                 || value instanceof TemporalAccessor
                 || value instanceof TemporalAmount
                 || value instanceof Date
@@ -345,7 +292,7 @@ final class LinaMuleBridge {
             return value;
         }
         if (seen.put(value, Boolean.TRUE) != null) {
-            return null;
+            throw new ModuleException("A Java input contains a reference cycle", LinaErrorType.FORMAT_ERROR);
         }
         try {
             if (value instanceof Map<?, ?> map) {
@@ -371,7 +318,16 @@ final class LinaMuleBridge {
                 return list;
             }
             if (value instanceof Record) {
-                return value;
+                Map<String, Object> fields = new LinkedHashMap<>();
+                for (var field : value.getClass().getRecordComponents()) {
+                    try {
+                        fields.put(field.getName(), normalizeJavaObject(field.getAccessor().invoke(value), depth + 1, seen));
+                    } catch (ReflectiveOperationException e) {
+                        throw new ModuleException("Cannot read record field " + field.getName(),
+                                LinaErrorType.FORMAT_ERROR, e);
+                    }
+                }
+                return fields;
             }
             // JavaBean / Mule Attributes POJO -> Map of public getter properties
             Map<String, Object> beanMap = extractBeanProperties(value, depth, seen);
@@ -405,12 +361,14 @@ final class LinaMuleBridge {
             } else {
                 continue;
             }
+            Object propValue;
             try {
-                Object propValue = method.invoke(bean);
-                map.put(propName, normalizeJavaObject(propValue, depth + 1, seen));
+                propValue = method.invoke(bean);
             } catch (ReflectiveOperationException | RuntimeException ignored) {
-                // Skip inaccessible or throwing getters on framework proxies
+                // Some framework proxies do not expose every getter.
+                continue;
             }
+            map.put(propName, normalizeJavaObject(propValue, depth + 1, seen));
         }
         return map;
     }
@@ -419,21 +377,25 @@ final class LinaMuleBridge {
         try (InputStream stream = provider.openCursor()) {
             byte[] bytes = stream.readNBytes(MAX_NESTED_STREAM_BYTES + 1);
             if (bytes.length > MAX_NESTED_STREAM_BYTES) {
-                return null;
+                throw new ModuleException("Nested stream exceeds the 2 MiB limit. Pass large data as payload.",
+                        LinaErrorType.LIMIT_EXCEEDED);
             }
-            String text = new String(bytes, StandardCharsets.UTF_8);
-            boolean isJson = mediaType != null
-                    && "json".equalsIgnoreCase(mediaType.getSubType());
-            if (isJson || "application/json".equals(sniffMediaType(bytes))) {
+            String text = new String(bytes, mediaType == null ? StandardCharsets.UTF_8
+                    : mediaType.getCharset().orElse(StandardCharsets.UTF_8));
+            boolean json = mediaType != null && ("json".equalsIgnoreCase(mediaType.getSubType())
+                    || mediaType.getSubType().toLowerCase(Locale.ROOT).endsWith("+json"));
+            if (json || (resolveStructuredMediaType(mediaType) == null
+                    && "application/json".equals(sniffMediaType(bytes)))) {
                 try {
                     return Json.parse(text);
-                } catch (Json.ParseException ignored) {
-                    return text;
+                } catch (Json.ParseException e) {
+                    throw new ModuleException("Invalid JSON in a nested stream: " + e.getMessage(),
+                            LinaErrorType.FORMAT_ERROR, e);
                 }
             }
             return text;
-        } catch (IOException | RuntimeException ignored) {
-            return null;
+        } catch (IOException e) {
+            throw new ModuleException("Failed to read a nested stream: " + e.getMessage(), LinaErrorType.BACKEND, e);
         }
     }
 
@@ -448,7 +410,7 @@ final class LinaMuleBridge {
         }
     }
 
-    private static String sniffMediaType(byte[] bytes) {
+    static String sniffMediaType(byte[] bytes) {
         int i = 0;
         while (i < bytes.length && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) {
             i++;
@@ -466,91 +428,7 @@ final class LinaMuleBridge {
         return null;
     }
 
-    /**
-     * Minimal dependency-free JSON serializer used when forwarding Java
-     * objects to the {@code lina serve} process backend.
-     */
-    static String toJson(Object value) {
-        StringBuilder sb = new StringBuilder(128);
-        writeJson(sb, value);
-        return sb.toString();
-    }
-
-    private static void writeJson(StringBuilder sb, Object value) {
-        if (value == null) {
-            sb.append("null");
-        } else if (value instanceof Boolean b) {
-            sb.append(b ? "true" : "false");
-        } else if (value instanceof Integer || value instanceof Long || value instanceof Short
-                || value instanceof Byte || value instanceof BigInteger || value instanceof BigDecimal) {
-            sb.append(value);
-        } else if (value instanceof Number n) {
-            double d = n.doubleValue();
-            if (Double.isNaN(d) || Double.isInfinite(d)) {
-                writeJsonString(sb, String.valueOf(d));
-            } else {
-                sb.append(n);
-            }
-        } else if (value instanceof CharSequence s) {
-            writeJsonString(sb, s.toString());
-        } else if (value instanceof Map<?, ?> map) {
-            sb.append('{');
-            boolean first = true;
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                if (!first) {
-                    sb.append(',');
-                }
-                first = false;
-                writeJsonString(sb, String.valueOf(entry.getKey()));
-                sb.append(':');
-                writeJson(sb, entry.getValue());
-            }
-            sb.append('}');
-        } else if (value instanceof Iterable<?> items) {
-            sb.append('[');
-            boolean first = true;
-            for (Object item : items) {
-                if (!first) {
-                    sb.append(',');
-                }
-                first = false;
-                writeJson(sb, item);
-            }
-            sb.append(']');
-        } else {
-            writeJsonString(sb, String.valueOf(value));
-        }
-    }
-
-    private static void writeJsonString(StringBuilder sb, String s) {
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\b' -> sb.append("\\b");
-                case '\f' -> sb.append("\\f");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> {
-                    if (c < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-                }
-            }
-        }
-        sb.append('"');
-    }
-
-    /**
-     * OutputStream that keeps small streaming results in RAM (up to
-     * {@code thresholdBytes}) and automatically spills larger streams to a
-     * delete-on-close temporary file so JVM heap stays bounded.
-     */
+    /** Holds a small result in memory and transfers larger files to the returned stream. */
     static final class ThresholdOutputStream extends OutputStream {
         private final int thresholdBytes;
         private ByteArrayOutputStream memory;
@@ -602,45 +480,22 @@ final class LinaMuleBridge {
             if (fileOut != null) {
                 fileOut.close();
                 fileOut = null;
-                Path path = spillFile;
-                InputStream delegate = Files.newInputStream(path);
-                return new InputStream() {
-                    @Override
-                    public int read() throws IOException {
-                        return delegate.read();
-                    }
-
-                    @Override
-                    public int read(byte[] b, int off, int len) throws IOException {
-                        return delegate.read(b, off, len);
-                    }
-
-                    @Override
-                    public void close() throws IOException {
-                        try {
-                            delegate.close();
-                        } finally {
-                            Files.deleteIfExists(path);
-                        }
-                    }
-                };
+                InputStream stream = Files.newInputStream(spillFile, StandardOpenOption.DELETE_ON_CLOSE);
+                spillFile = null;
+                return stream;
             }
             return new ByteArrayInputStream(memory.toByteArray());
         }
 
-        void cleanupOnError() {
+        @Override
+        public void close() throws IOException {
             try {
                 if (fileOut != null) {
                     fileOut.close();
                 }
-            } catch (IOException ignored) {
-                // Best effort cleanup
-            }
-            if (spillFile != null) {
-                try {
+            } finally {
+                if (spillFile != null) {
                     Files.deleteIfExists(spillFile);
-                } catch (IOException ignored) {
-                    // Best effort cleanup
                 }
             }
         }

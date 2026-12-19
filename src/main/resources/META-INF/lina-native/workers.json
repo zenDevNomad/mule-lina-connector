@@ -1,0 +1,10 @@
+{
+  "revision": "1a5882825a2cf91779d5ea412d0e3a0d573a5181",
+  "sha256": {
+    "macos-aarch64/lina": "16690c1c9b321dcdce3ed6174cb67fb28049ee627636f3f2934400a3b5df7a02",
+    "macos-x86_64/lina": "429582f77b9da42edb7cd0be8b519c6a88a4d6e264c508f4267c300677dc0cea",
+    "linux-aarch64/lina": "3082293c2eea044b02ad306dae80b87b8558451cb76ffbf5f03274692826c7af",
+    "linux-x86_64/lina": "c90f445b30a16ba35c5b4382effe1a8bc2e7b8dd1bb74a8fe3c54768bbf91e1d",
+    "windows-x86_64/lina.exe": "25dbb504e7b10fcb128ac975de23ebd34d07246f6362734f475bc353f2314dbd"
+  }
+}

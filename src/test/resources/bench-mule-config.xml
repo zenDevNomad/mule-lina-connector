@@ -1,0 +1,224 @@
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:lina="http://www.mulesoft.org/schema/mule/lina"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/lina http://www.mulesoft.org/schema/mule/lina/current/mule-lina.xsd">
+
+  <!-- Bundled process-isolated native worker pool (zero manual binary install) -->
+  <lina:config name="bench-lina"
+               autoHeader="false"
+               maxMemoryBytes="536870912"
+               timeoutMs="120000"
+               servePoolSize="2"
+               serveRequestTimeoutMs="120000"/>
+
+  <!-- 1. JSON Filter & Reshape (also used for scaling 5k/25k/50k/100k and small API payload) -->
+  <flow name="dw-json-filter">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false
+---
+(payload filter (o) -> o.status == "paid" and o.total >= 100) map (o) -> { id: o.id, region: o.region, total: o.total, itemCount: sizeOf(o.items) }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-json-filter">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/json indent=false
+---
+(payload filter (o) -> o.status == "paid" && o.total >= 100)
+  map (o) -> {
+    id: o.id,
+    region: o.region,
+    total: o.total,
+    itemCount: sizeOf(o.items)
+  }]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 2. JSON Group & Aggregate -->
+  <flow name="dw-json-groupby">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false
+---
+(payload groupBy (o) -> o.region) mapObject (orders, region) -> { (region): { orders: sizeOf(orders), revenue: sum(orders map (o) -> o.total) } }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-json-groupby">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/json indent=false
+---
+(payload groupBy (o) -> o.region)
+  mapObject (orders, region) -> {
+    (region): {
+      orders: sizeOf(orders),
+      revenue: sum(orders map (o) -> o.total)
+    }
+  }]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 3. JSON Sort & Top 100 -->
+  <flow name="dw-json-sort">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false
+---
+((payload orderBy (o) -> -o.total)[0 to 99]) map (o) -> { id: o.id, region: o.region, total: o.total }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-json-sort">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/json indent=false
+---
+((payload orderBy (o) -> -o.total)[0 to 99])
+  map (o) -> { id: o.id, region: o.region, total: o.total }]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 4. Multi-Input Join (customers in vars.customers) -->
+  <flow name="dw-json-join">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false
+var byId = { (vars.customers map (c) -> (c.id): c) }
+---
+payload map (o) -> do { var c = byId[o.customerId] --- { id: o.id, customer: c.name, tier: c.tier, total: o.total } }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-json-join">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/json indent=false
+var byId = { (vars.customers map (c) -> { (c.id): c }) }
+---
+payload map (o) -> do {
+  var c = byId[o.customerId]
+  ---
+  { id: o.id, customer: c.name, tier: c.tier, total: o.total }
+}]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 5. CSV -> JSON -->
+  <flow name="dw-csv-to-json">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false
+---
+(payload filter (r) -> r.active == "true" and (r.score as Number) >= 80) map (r) -> { id: r.id, region: r.region, score: r.score as Number }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-csv-to-json">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/json indent=false
+---
+(payload filter (r) -> r.active == "true" && (r.score as Number) >= 80)
+  map (r) -> { id: r.id, region: r.region, score: r.score as Number }]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 6. XML -> JSON -->
+  <flow name="dw-xml-to-json">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false
+---
+(payload.orders.*order filter (o) -> o.@status == "paid") map (o) -> { id: o.@id, region: o.@region, total: o.total as Number, itemCount: sizeOf(o.items.*item) }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-xml-to-json">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/json indent=false
+---
+(payload.orders.*order filter (o) -> o.@status == "paid")
+  map (o) -> {
+    id: o.@id,
+    region: o.@region,
+    total: o.total as Number,
+    itemCount: sizeOf(o.items.*item)
+  }]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 7. XML -> XML Reshape -->
+  <flow name="dw-xml-to-xml">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/xml indent=false
+---
+summary: { ((payload.orders.*order filter (o) -> o.@status == "paid") map (o) -> { order @(id: o.@id, region: o.@region): { total: o.total, itemCount: sizeOf(o.items.*item) } }) }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-xml-to-xml">
+    <lina:transform config-ref="bench-lina">
+      <lina:script><![CDATA[%lina 0.1
+output application/xml indent=false
+---
+{
+  summary: {
+    ((payload.orders.*order filter (o) -> o.@status == "paid")
+      map (o) -> {
+        order @(id: o.@id, region: o.@region): {
+          total: o.total,
+          itemCount: sizeOf(o.items.*item)
+        }
+      })
+  }
+}]]></lina:script>
+    </lina:transform>
+  </flow>
+
+  <!-- 8. Large JSON Streaming (250k orders ~42 MiB) -->
+  <flow name="dw-json-stream">
+    <ee:transform>
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json indent=false, deferred=true
+---
+(payload filter (o) -> o.status == "paid" and o.total >= 100) map (o) -> { id: o.id, region: o.region, total: o.total }]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <flow name="lina-json-stream">
+    <lina:transform config-ref="bench-lina" streaming="true">
+      <lina:script><![CDATA[%lina 0.1
+input payload application/json streaming=true
+output application/json indent=false
+---
+(payload filter (o) -> o.status == "paid" && o.total >= 100)
+  map (o) -> { id: o.id, region: o.region, total: o.total }]]></lina:script>
+    </lina:transform>
+  </flow>
+
+</mule>

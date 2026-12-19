@@ -18,16 +18,10 @@ final class LinaScriptPreparer {
 
     private static final Pattern SEPARATOR_LINE = Pattern.compile("(?m)^[ \\t]*---[ \\t]*$");
     private static final Pattern OUTPUT_DIRECTIVE = Pattern.compile("(?m)^([ \\t]*output[ \\t]+)([^\\r\\n]+)$");
-    private static final Pattern BLOCK_COMMENT = Pattern.compile("/\\*.*?\\*/", Pattern.DOTALL);
-    private static final Pattern LINE_COMMENT = Pattern.compile("(?m)//[^\\r\\n]*$");
-    private static final Pattern INPUT_PAYLOAD_STREAMING =
-            Pattern.compile("(?m)^[ \\t]*input[ \\t]+payload\\b[^\\r\\n]*\\bstreaming[ \\t]*=[ \\t]*true\\b");
-    private static final Pattern OUTPUT_DEFERRED =
-            Pattern.compile("(?m)^[ \\t]*output\\b[^\\r\\n]*\\bdeferred[ \\t]*=[ \\t]*true\\b");
 
     private LinaScriptPreparer() {}
 
-    record PreparedScript(String source, String scriptName, String cacheKey, boolean requestsStreaming) {}
+    record PreparedScript(String source, String scriptName, String cacheKey) {}
 
     /**
      * Resolves either an inline script or a classpath resource, then applies
@@ -64,27 +58,8 @@ final class LinaScriptPreparer {
         }
 
         String prepared = applyDirectives(rawSource, outputMediaTypeOverride, languageOptions);
-        boolean requestsStreaming = detectStreamingRequested(prepared);
         String cacheKey = scriptName + "\u0000" + prepared;
-        return new PreparedScript(prepared, scriptName, cacheKey, requestsStreaming);
-    }
-
-    /**
-     * Checks whether the script header declares {@code streaming=true} on
-     * {@code input payload} or {@code deferred=true} on {@code output}.
-     */
-    static boolean detectStreamingRequested(String source) {
-        if (source == null || source.isEmpty()) {
-            return false;
-        }
-        Matcher sep = SEPARATOR_LINE.matcher(source);
-        if (!sep.find()) {
-            return false;
-        }
-        String header = source.substring(0, sep.start());
-        String stripped = LINE_COMMENT.matcher(BLOCK_COMMENT.matcher(header).replaceAll(" ")).replaceAll("");
-        return INPUT_PAYLOAD_STREAMING.matcher(stripped).find()
-                || OUTPUT_DEFERRED.matcher(stripped).find();
+        return new PreparedScript(prepared, scriptName, cacheKey);
     }
 
     static String applyDirectives(

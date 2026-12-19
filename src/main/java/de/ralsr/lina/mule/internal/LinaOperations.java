@@ -4,11 +4,6 @@ import static org.mule.runtime.api.meta.ExpressionSupport.NOT_SUPPORTED;
 import static org.mule.runtime.extension.api.annotation.param.MediaType.ANY;
 
 import de.ralsr.lina.LinaInput;
-import de.ralsr.lina.LinaResult;
-import de.ralsr.lina.LinaRunInfo;
-import de.ralsr.lina.LinaRunOptions;
-import de.ralsr.lina.LinaScript;
-import de.ralsr.lina.mule.api.LinaBackendType;
 import de.ralsr.lina.mule.api.LinaErrorType;
 import de.ralsr.lina.mule.api.LinaMetadata;
 import de.ralsr.lina.mule.api.LinaValidationResult;
@@ -16,10 +11,12 @@ import de.ralsr.lina.serve.ServeLog;
 import de.ralsr.lina.serve.ServeResult;
 import de.ralsr.lina.serve.ServeRunOptions;
 import de.ralsr.lina.serve.ServeScript;
+import de.ralsr.lina.serve.ServeStreamResult;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,9 +44,10 @@ import org.slf4j.LoggerFactory;
  * Operations exposed by the Mule 4 Lina connector:
  *
  * <ul>
- *   <li>{@link #transform} — inline script or classpath {@code .lina} file transformation,
- *       with automatic constant-memory streaming when the script declares {@code streaming=true}
- *       or {@code deferred=true} (or when {@code streaming="true"} is set on the operation)</li>
+ *   <li>{@link #transform} — inline script or classpath {@code .lina} file transformation
+ *       running on process-isolated native {@code lina serve} workers, with automatic
+ *       chunked input and output when the script declares {@code streaming=true}
+ *       or {@code deferred=true} (or for large payloads / when {@code streaming="true"} is set)</li>
  *   <li>{@link #check} — payload validation and static script checking</li>
  * </ul>
  *
@@ -60,21 +58,18 @@ import org.slf4j.LoggerFactory;
 public class LinaOperations {
 
     private static final Logger SCRIPT_LOGGER = LoggerFactory.getLogger("de.ralsr.lina.script");
+    private static final String BACKEND_NAME = "NATIVE";
     private static final int STREAM_SPILL_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MiB
+    private static final int BINARY_STREAM_THRESHOLD_BYTES = 64 * 1024; // 64 KiB
 
     /**
      * Transforms the Mule payload (with {@code attributes}, {@code vars}, and
      * Mule configuration properties automatically available) using an inline
      * Lina script or a classpath {@code .lina} file.
-     *
-     * <p>When the script declares {@code streaming=true} on {@code input payload}
-     * or {@code deferred=true} on {@code output}, or when {@code streaming=true}
-     * is set on the operation, runs through Lina's constant-memory streaming
-     * pipeline ({@code InputStream -> InputStream}) on the WASM backend.
      */
     @org.mule.runtime.extension.api.annotation.param.MediaType(value = ANY, strict = false)
     @DisplayName("Transform")
-    @Summary("Run a Lina transformation (inline script or .lina file) with payload, attributes, vars, and Mule properties automatically available. Streams in constant memory when the script sets streaming=true / deferred=true or when Streaming is enabled. To store the result in a variable without replacing payload, set Mule's Target Variable (Advanced -> Target).")
+    @Summary("Run a Lina transformation (inline script or .lina file) on process-isolated native workers with payload, attributes, vars, and Mule properties automatically available. Supported plans process records as they arrive. To store the result in a variable without replacing payload, set Mule's Target Variable (Advanced -> Target).")
     @Throws(LinaErrorProvider.class)
     public Result<InputStream, LinaMetadata> transform(
             @Config LinaConfiguration config,
@@ -139,7 +134,7 @@ public class LinaOperations {
 
             @Optional(defaultValue = "false")
             @DisplayName("Streaming")
-            @Summary("Force constant-memory streaming over large JSON arrays, NDJSON, CSV, or XML payloads (WASM backend). Streaming is also enabled automatically when the script declares 'streaming=true' on input payload or 'deferred=true' on output.")
+            @Summary("Send the payload in binary chunks. Supported plans process records as they arrive. The script can also request this with streaming=true or deferred=true.")
             @Placement(tab = Placement.ADVANCED_TAB, order = 2)
             boolean streaming,
 
@@ -151,7 +146,7 @@ public class LinaOperations {
 
             @Optional
             @DisplayName("Max Memory Override (bytes)")
-            @Summary("Optional per-operation heap memory limit in bytes (WASM backend).")
+            @Summary("Optional per-operation heap memory limit in bytes.")
             @Placement(tab = Placement.ADVANCED_TAB, order = 4)
             Long maxMemoryBytes) {
 
@@ -163,152 +158,78 @@ public class LinaOperations {
                 ? new ArrayList<>()
                 : null;
 
-        boolean useStreaming = streaming || prepared.requestsStreaming();
-        if (useStreaming) {
-            return executeStreaming(
-                    config,
-                    prepared,
-                    payload,
-                    inputMediaType,
-                    attributes,
-                    vars,
-                    properties,
-                    timeoutMs,
-                    maxMemoryBytes,
-                    capturedLogs,
-                    startNanos);
-        }
+        try (LinaConfiguration.CachedScript cached = config.getOrCompile(prepared)) {
+            ServeScript compiled = cached.script;
+            Map<String, String> declared = declaredInputMediaTypes(compiled);
+            ServeRunOptions runOptions = config.buildRunOptions(
+                    cached.referencedPropertyKeys, properties, timeoutMs, maxMemoryBytes);
 
-        try {
-            if (config.getBackend() == LinaBackendType.WASM) {
-                LinaScript compiled = config.getOrCompileWasm(prepared, timeoutMs, maxMemoryBytes);
-                Map<String, LinaInput> inputs = buildInputs(
-                        payload, inputMediaType, attributes, vars, declaredInputMediaTypes(compiled), true);
-                LinaRunOptions runOptions = config.buildWasmRunOptions(
-                        prepared.scriptName(), properties, timeoutMs, maxMemoryBytes, capturedLogs);
-                LinaResult result = compiled.run(inputs, runOptions);
-
-                byte[] outputBytes = result.bytes();
-                String resolvedMime = result.mediaType();
-                long elapsedMs = elapsedMs(startNanos);
-
-                LinaMetadata metadata = new LinaMetadata(
-                        resolvedMime,
-                        elapsedMs,
-                        prepared.scriptName(),
-                        LinaBackendType.WASM.name(),
-                        false,
-                        outputBytes.length,
-                        capturedLogs);
-
-                return Result.<InputStream, LinaMetadata>builder()
-                        .output(new ByteArrayInputStream(outputBytes))
-                        .mediaType(LinaMuleBridge.toMuleMediaType(resolvedMime))
-                        .length(outputBytes.length)
-                        .attributes(metadata)
-                        .build();
-            } else {
-                ServeScript compiled = config.getOrCompileServe(prepared);
-                Map<String, LinaInput> inputs = buildInputs(
-                        payload, inputMediaType, attributes, vars, declaredServeInputMediaTypes(compiled), false);
-                ServeRunOptions runOptions = config.buildServeRunOptions(properties, timeoutMs);
-                ServeResult result = config.getServePool().run(compiled, inputs, runOptions);
-
-                forwardServeLogs(prepared.scriptName(), result.logs(), capturedLogs);
-                byte[] outputBytes = result.bytes();
-                String resolvedMime = result.mediaType();
-                long elapsedMs = elapsedMs(startNanos);
-
-                LinaMetadata metadata = new LinaMetadata(
-                        resolvedMime,
-                        elapsedMs,
-                        prepared.scriptName(),
-                        LinaBackendType.SERVE.name(),
-                        false,
-                        outputBytes.length,
-                        capturedLogs);
-
-                return Result.<InputStream, LinaMetadata>builder()
-                        .output(new ByteArrayInputStream(outputBytes))
-                        .mediaType(LinaMuleBridge.toMuleMediaType(resolvedMime))
-                        .length(outputBytes.length)
-                        .attributes(metadata)
-                        .build();
+            Map<String, LinaInput> inputs = buildOtherInputs(attributes, vars, declared);
+            Object value = payload != null ? payload.getValue() : null;
+            boolean stream = streaming || compiled.requestsStreaming()
+                    || value instanceof CursorStreamProvider || value instanceof InputStream
+                    || (value instanceof byte[] bytes && bytes.length >= BINARY_STREAM_THRESHOLD_BYTES);
+            if (stream) {
+                try (var buffer = new LinaMuleBridge.ThresholdOutputStream(STREAM_SPILL_THRESHOLD_BYTES)) {
+                    ServeStreamResult result = runStream(config, compiled, inputs, payload, inputMediaType,
+                            declared.get("payload"), buffer, runOptions);
+                    forwardServeLogs(prepared.scriptName(), result.logs(), capturedLogs);
+                    return result(buffer.toInputStream(), buffer.totalBytes(), result.mediaType(),
+                            result.streamed(), prepared.scriptName(), capturedLogs, startNanos);
+                }
             }
-        } catch (Throwable error) {
+
+            inputs.put("payload", LinaMuleBridge.toLinaInput(
+                    "payload", payload, inputMediaType, declared.get("payload")));
+            ServeResult result = config.getServePool().run(compiled, inputs, runOptions);
+            forwardServeLogs(prepared.scriptName(), result.logs(), capturedLogs);
+            return result(new ByteArrayInputStream(result.bytes()), result.bytes().length, result.mediaType(),
+                    false, prepared.scriptName(), capturedLogs, startNanos);
+        } catch (IOException | RuntimeException error) {
             throw LinaMuleBridge.toModuleException(error);
         }
     }
 
-    private Result<InputStream, LinaMetadata> executeStreaming(
-            LinaConfiguration config,
-            LinaScriptPreparer.PreparedScript prepared,
-            TypedValue<Object> payload,
-            String inputMediaType,
-            TypedValue<Object> attributes,
-            TypedValue<Object> vars,
-            Map<String, String> properties,
-            Long timeoutMs,
-            Long maxMemoryBytes,
-            List<String> capturedLogs,
-            long startNanos) {
-
-        config.requireWasmForStreaming();
-        LinaMuleBridge.ThresholdOutputStream buffer =
-                new LinaMuleBridge.ThresholdOutputStream(STREAM_SPILL_THRESHOLD_BYTES);
-
+    private static Result<InputStream, LinaMetadata> result(
+            InputStream output, long length, String mime, boolean streamed,
+            String name, List<String> logs, long startNanos) throws IOException {
         try {
-            LinaScript compiled = config.getOrCompileWasm(prepared, timeoutMs, maxMemoryBytes);
-            Map<String, String> declared = declaredInputMediaTypes(compiled);
-
-            // Non-payload inputs are passed as regular LinaInputs
-            Map<String, LinaInput> otherInputs = new LinkedHashMap<>();
-            if (attributes != null && attributes.getValue() != null) {
-                otherInputs.put("attributes",
-                        LinaMuleBridge.toLinaInput("attributes", attributes, declared.get("attributes"), true));
-            }
-            if (vars != null && vars.getValue() != null) {
-                otherInputs.put("vars",
-                        LinaMuleBridge.toLinaInput("vars", vars, declared.get("vars"), true));
-            }
-
-            String effectiveInputMime = (inputMediaType != null && !inputMediaType.isBlank())
-                    ? inputMediaType.trim()
-                    : LinaMuleBridge.resolveStructuredMediaType(
-                            payload != null && payload.getDataType() != null ? payload.getDataType().getMediaType() : null,
-                            declared.get("payload"));
-
-            LinaRunOptions runOptions = config.buildWasmRunOptions(
-                    prepared.scriptName(), properties, timeoutMs, maxMemoryBytes, capturedLogs);
-
-            LinaRunInfo runInfo;
-            try (InputStream payloadStream = toInputStream(payload)) {
-                runInfo = compiled.run(otherInputs, payloadStream, effectiveInputMime, buffer, runOptions);
-            }
-            InputStream outputStream = buffer.toInputStream();
-            long elapsedMs = elapsedMs(startNanos);
-
-            LinaMetadata metadata = new LinaMetadata(
-                    runInfo.mediaType(),
-                    elapsedMs,
-                    prepared.scriptName(),
-                    LinaBackendType.WASM.name(),
-                    runInfo.streamed(),
-                    buffer.totalBytes(),
-                    capturedLogs);
-
             return Result.<InputStream, LinaMetadata>builder()
-                    .output(outputStream)
-                    .mediaType(LinaMuleBridge.toMuleMediaType(runInfo.mediaType()))
-                    .length(buffer.totalBytes())
-                    .attributes(metadata)
+                    .output(output)
+                    .mediaType(LinaMuleBridge.toMuleMediaType(mime))
+                    .length(length)
+                    .attributes(new LinaMetadata(mime, elapsedMs(startNanos), name, BACKEND_NAME, streamed, length, logs))
                     .build();
-        } catch (IOException io) {
-            buffer.cleanupOnError();
-            throw new ModuleException("Streaming Lina I/O failed: " + io.getMessage(), LinaErrorType.BACKEND, io);
-        } catch (Throwable error) {
-            buffer.cleanupOnError();
-            throw LinaMuleBridge.toModuleException(error);
+        } catch (RuntimeException error) {
+            output.close();
+            throw error;
+        }
+    }
+
+    private static ServeStreamResult runStream(
+            LinaConfiguration config, ServeScript compiled, Map<String, LinaInput> inputs,
+            TypedValue<Object> payload, String override, String declared,
+            OutputStream output, ServeRunOptions options) throws IOException {
+        Object value = payload != null ? payload.getValue() : null;
+        if (!(value instanceof CursorStreamProvider) && !(value instanceof InputStream)) {
+            // Use identical null, text, Java bean and media type handling in both transports.
+            LinaInput input = LinaMuleBridge.toLinaInput("payload", payload, override, declared);
+            return config.getServePool().runStream(compiled, inputs,
+                    new ByteArrayInputStream(input.bytes()), input.mediaType(), output, options);
+        }
+
+        String mime = resolvePayloadMediaType(payload, override);
+        InputStream source = value instanceof CursorStreamProvider provider ? provider.openCursor() : (InputStream) value;
+        try (InputStream in = source) {
+            if (mime == null && declared == null) {
+                PushbackInputStream peek = new PushbackInputStream(in, 4096);
+                byte[] prefix = peek.readNBytes(4096);
+                peek.unread(prefix);
+                mime = LinaMuleBridge.sniffMediaType(prefix);
+                return config.getServePool().runStream(compiled, inputs, peek,
+                        mime != null ? mime : "application/octet-stream", output, options);
+            }
+            return config.getServePool().runStream(compiled, inputs, in, mime, output, options);
         }
     }
 
@@ -318,7 +239,7 @@ public class LinaOperations {
      */
     @org.mule.runtime.extension.api.annotation.param.MediaType(value = "application/java", strict = false)
     @DisplayName("Check / Validate")
-    @Summary("Validate a payload against a Lina script or type contract, or statically check a script. Set Target Variable (Advanced -> Target) if you want to keep payload intact when failOnError=false.")
+    @Summary("Validate a payload against a Lina script or type contract, or statically check a script. Set Target Variable (Advanced -> Target) to keep the original payload.")
     @Throws(LinaErrorProvider.class)
     public LinaValidationResult check(
             @Config LinaConfiguration config,
@@ -385,48 +306,28 @@ public class LinaOperations {
         LinaScriptPreparer.PreparedScript prepared = LinaScriptPreparer.prepare(
                 script, scriptResource, null, config.getLanguageOptions());
 
-        try {
-            if (config.getBackend() == LinaBackendType.WASM) {
-                LinaScript compiled = config.getOrCompileWasm(prepared, timeoutMs, null);
-                List<String> inputNames = compiled.inputs().stream().map(LinaScript.Input::name).toList();
+        try (LinaConfiguration.CachedScript cached = config.getOrCompile(prepared)) {
+            ServeScript compiled = cached.script;
+            List<String> inputNames = compiled.inputs().stream().map(ServeScript.Input::name).toList();
 
-                if (!compileOnly) {
-                    Map<String, LinaInput> inputs = buildInputs(
-                            payload, attributes, vars, declaredInputMediaTypes(compiled), true);
-                    LinaRunOptions runOptions = config.buildWasmRunOptions(
-                            prepared.scriptName(), properties, timeoutMs, null, null);
-                    compiled.run(inputs, runOptions);
-                }
-
-                return new LinaValidationResult(
-                        true,
-                        compiled.outputMediaType(),
-                        inputNames,
-                        elapsedMs(startNanos),
-                        LinaBackendType.WASM.name(),
-                        prepared.scriptName(),
-                        compileOnly ? "Script compiled successfully." : "Validation passed.");
-            } else {
-                ServeScript compiled = config.getOrCompileServe(prepared);
-                List<String> inputNames = compiled.inputs().stream().map(ServeScript.Input::name).toList();
-
-                if (!compileOnly) {
-                    Map<String, LinaInput> inputs = buildInputs(
-                            payload, attributes, vars, declaredServeInputMediaTypes(compiled), false);
-                    ServeRunOptions runOptions = config.buildServeRunOptions(properties, timeoutMs);
-                    config.getServePool().run(compiled, inputs, runOptions);
-                }
-
-                return new LinaValidationResult(
-                        true,
-                        compiled.outputMediaType(),
-                        inputNames,
-                        elapsedMs(startNanos),
-                        LinaBackendType.SERVE.name(),
-                        prepared.scriptName(),
-                        compileOnly ? "Script compiled successfully." : "Validation passed.");
+            if (!compileOnly) {
+                Map<String, String> declared = declaredInputMediaTypes(compiled);
+                Map<String, LinaInput> inputs = buildOtherInputs(attributes, vars, declared);
+                ServeRunOptions runOptions = config.buildRunOptions(
+                        cached.referencedPropertyKeys, properties, timeoutMs, null);
+                runStream(config, compiled, inputs, payload, null, declared.get("payload"),
+                        OutputStream.nullOutputStream(), runOptions);
             }
-        } catch (Throwable error) {
+
+            return new LinaValidationResult(
+                    true,
+                    compiled.outputMediaType(),
+                    inputNames,
+                    elapsedMs(startNanos),
+                    BACKEND_NAME,
+                    prepared.scriptName(),
+                    compileOnly ? "Script compiled successfully." : "Validation passed.");
+        } catch (IOException | RuntimeException error) {
             ModuleException mapped = LinaMuleBridge.toModuleException(error);
             if (failOnError) {
                 throw mapped;
@@ -436,63 +337,42 @@ public class LinaOperations {
                     null,
                     List.of(),
                     elapsedMs(startNanos),
-                    config.getBackend().name(),
+                    BACKEND_NAME,
                     prepared.scriptName(),
                     mapped.getMessage());
         }
     }
 
-    private static Map<String, LinaInput> buildInputs(
+    private static String resolvePayloadMediaType(
             TypedValue<Object> payload,
-            TypedValue<Object> attributes,
-            TypedValue<Object> vars,
-            Map<String, String> declaredMediaTypes,
-            boolean allowNativeValues) {
-        return buildInputs(payload, null, attributes, vars, declaredMediaTypes, allowNativeValues);
+            String inputMediaTypeOverride) {
+        if (inputMediaTypeOverride != null && !inputMediaTypeOverride.isBlank()) {
+            return inputMediaTypeOverride.trim();
+        }
+        return LinaMuleBridge.resolveStructuredMediaType(
+                payload != null && payload.getDataType() != null ? payload.getDataType().getMediaType() : null);
     }
 
-    private static Map<String, LinaInput> buildInputs(
-            TypedValue<Object> payload,
-            String inputMediaTypeOverride,
+    private static Map<String, LinaInput> buildOtherInputs(
             TypedValue<Object> attributes,
             TypedValue<Object> vars,
-            Map<String, String> declaredMediaTypes,
-            boolean allowNativeValues) {
+            Map<String, String> declaredMediaTypes) {
         Map<String, LinaInput> inputs = new LinkedHashMap<>();
-        inputs.put("payload",
-                LinaMuleBridge.toLinaInput(
-                        "payload",
-                        payload,
-                        inputMediaTypeOverride,
-                        declaredMediaTypes.get("payload"),
-                        allowNativeValues));
-        if (attributes != null && attributes.getValue() != null) {
+        if (declaredMediaTypes.containsKey("attributes")) {
             inputs.put("attributes",
-                    LinaMuleBridge.toLinaInput("attributes", attributes, declaredMediaTypes.get("attributes"), allowNativeValues));
+                    LinaMuleBridge.toLinaInput("attributes", attributes, declaredMediaTypes.get("attributes")));
         }
-        if (vars != null && vars.getValue() != null) {
+        if (declaredMediaTypes.containsKey("vars")) {
             inputs.put("vars",
-                    LinaMuleBridge.toLinaInput("vars", vars, declaredMediaTypes.get("vars"), allowNativeValues));
+                    LinaMuleBridge.toLinaInput("vars", vars, declaredMediaTypes.get("vars")));
         }
         return inputs;
     }
 
-    private static Map<String, String> declaredInputMediaTypes(LinaScript script) {
-        Map<String, String> map = new LinkedHashMap<>();
-        for (LinaScript.Input input : script.inputs()) {
-            if (input.mediaType() != null) {
-                map.put(input.name(), input.mediaType());
-            }
-        }
-        return map;
-    }
-
-    private static Map<String, String> declaredServeInputMediaTypes(ServeScript script) {
+    private static Map<String, String> declaredInputMediaTypes(ServeScript script) {
         Map<String, String> map = new LinkedHashMap<>();
         for (ServeScript.Input input : script.inputs()) {
-            if (input.mediaType() != null) {
-                map.put(input.name(), input.mediaType());
-            }
+            map.put(input.name(), input.mediaType());
         }
         return map;
     }
@@ -515,26 +395,6 @@ public class LinaOperations {
                 default -> SCRIPT_LOGGER.info("[{}] {}", scriptName, formatted);
             }
         }
-    }
-
-    private static InputStream toInputStream(TypedValue<Object> payload) {
-        if (payload == null || payload.getValue() == null) {
-            return new ByteArrayInputStream(new byte[0]);
-        }
-        Object raw = payload.getValue();
-        if (raw instanceof CursorStreamProvider provider) {
-            return provider.openCursor();
-        }
-        if (raw instanceof InputStream stream) {
-            return stream;
-        }
-        if (raw instanceof byte[] bytes) {
-            return new ByteArrayInputStream(bytes);
-        }
-        if (raw instanceof CharSequence chars) {
-            return new ByteArrayInputStream(chars.toString().getBytes(StandardCharsets.UTF_8));
-        }
-        return new ByteArrayInputStream(LinaMuleBridge.toJson(raw).getBytes(StandardCharsets.UTF_8));
     }
 
     private static long elapsedMs(long startNanos) {

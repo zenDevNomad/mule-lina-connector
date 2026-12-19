@@ -7,9 +7,8 @@
 
   <configuration-properties file="app.properties"/>
 
-  <!-- Default pure-Java WASM configuration (zero module-paths boilerplate — resolves src/main/resources first like DataWeave) -->
-  <lina:config name="lina-wasm-config"
-               backend="WASM"
+  <!-- Default bundled native worker pool configuration (zero module-paths boilerplate — resolves src/main/resources first like DataWeave) -->
+  <lina:config name="lina-config"
                resolveMuleProperties="true"
                autoHeader="true"
                defaultOutputMediaType="application/json"
@@ -18,20 +17,20 @@
                randomSeed="42"
                captureLogsInAttributes="true">
     <lina:default-properties>
-      <lina:default-property key="connector.env" value="test-wasm"/>
+      <lina:default-property key="connector.env" value="test-native"/>
     </lina:default-properties>
   </lina:config>
 
   <!-- Tight step/depth limits for safety testing -->
   <lina:config name="lina-limited-config"
-               backend="WASM"
+               maxOutputBytes="100"
                maxCallDepth="8"
                maxSteps="200"/>
 
   <!-- 1. Concise inline script (auto-header prepends %lina 0.1 + output application/json) -->
   <flow name="inline-auto-header-flow">
     <set-payload value='{"customer":"Ada","items":[{"price":10},{"price":25.5}]}' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[{
   customer: upper(payload.customer),
   itemCount: sizeOf(payload.items),
@@ -45,7 +44,7 @@
   <!-- 2. Per-call outputMediaType override (emit CSV from a JSON-default script) -->
   <flow name="csv-override-flow">
     <set-payload value='[{"id":"A1","qty":2},{"id":"B2","qty":5}]' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config" outputMediaType="application/csv">
+    <lina:transform config-ref="lina-config" outputMediaType="application/csv">
       <lina:script><![CDATA[%lina 0.1
 output application/json
 ---
@@ -60,7 +59,7 @@ payload map { sku: $.id, count: $.qty }]]></lina:script>
     <set-variable variableName="region" value="DACH"/>
     <set-variable variableName="customers" value="#[{ 'C-7': 'Grace Hopper' }]"/>
     <set-payload value='{"orderId":"ORD-99","customerId":"C-7","subtotal":100}' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config"
+    <lina:transform config-ref="lina-config"
                     scriptResource="lina/orders.lina"
                     attributes="#[{ headers: { 'x-request-id': 'req-123' } }]"/>
     <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
@@ -70,7 +69,7 @@ payload map { sku: $.id, count: $.qty }]]></lina:script>
   <!-- 4. Deterministic clock, random seed, default & per-call properties -->
   <flow name="deterministic-and-props-flow">
     <set-payload value='{}' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[%lina 0.1
 output application/json
 import prop from lina::Runtime
@@ -91,7 +90,7 @@ import prop from lina::Runtime
   <!-- 5. Setting variables via Mule's standard target="..." (keeps payload intact & works in downstream DW + Lina) -->
   <flow name="target-variable-flow">
     <set-payload value='{"name":"Lina","scores":[10,20,30]}' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config" target="computed">
+    <lina:transform config-ref="lina-config" target="computed">
       <lina:script><![CDATA[{
   greeting: "Hello, " ++ payload.name,
   total: sum(payload.scores),
@@ -103,29 +102,29 @@ import prop from lina::Runtime
     <set-variable variableName="dwGreeting" value="#[output java --- vars.computed.greeting]"/>
     <set-variable variableName="dwMax" value="#[output java --- vars.computed.stats.max]"/>
     <!-- Downstream Lina transform can also read vars.computed.* transparently -->
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[{ fromVar: vars.computed.greeting, doubledTotal: vars.computed.total * 2 }]]></lina:script>
     </lina:transform>
     <set-variable variableName="downstreamOutput" value="#[output java --- payload.^raw as String]"/>
   </flow>
 
-  <!-- 6. Constant-memory streaming transform via script header streaming=true (also chains into a second lina:transform to verify CursorStreamProvider chaining!) -->
+  <!-- 6. Streaming transform via script header streaming=true (also chains into a second lina:transform to verify CursorStreamProvider chaining!) -->
   <flow name="stream-transform-flow">
     <set-payload value='[{"id":1,"amount":20},{"id":2,"amount":50},{"id":3,"amount":125}]' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config"
+    <lina:transform config-ref="lina-config"
                     scriptResource="lina/stream-filter.lina"/>
     <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
     <set-variable variableName="streamMeta" value="#[attributes]"/>
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[{ chainedCount: sizeOf(payload), totalDoubled: sum(payload map $.doubled) }]]></lina:script>
     </lina:transform>
     <set-variable variableName="chainedOutput" value="#[output java --- payload.^raw as String]"/>
   </flow>
 
-  <!-- 6b. Constant-memory streaming enabled via deferred=true on output directive -->
+  <!-- 6b. Streaming enabled via deferred=true on output directive -->
   <flow name="stream-deferred-flow">
     <set-payload value='[{"id":1,"amount":20},{"id":2,"amount":75}]' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[%lina 0.1
 output application/json deferred=true
 ---
@@ -135,10 +134,10 @@ payload filter (item) -> item.amount >= 50]]></lina:script>
     <set-variable variableName="streamMeta" value="#[attributes]"/>
   </flow>
 
-  <!-- 6c. Constant-memory streaming forced via streaming="true" attribute on lina:transform -->
+  <!-- 6c. Streaming forced via streaming="true" attribute on lina:transform -->
   <flow name="stream-attribute-flow">
     <set-payload value='[{"id":1,"amount":20},{"id":2,"amount":80}]' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config" streaming="true">
+    <lina:transform config-ref="lina-config" streaming="true">
       <lina:script><![CDATA[%lina 0.1
 output application/json
 ---
@@ -151,26 +150,26 @@ payload filter (item) -> item.amount >= 50]]></lina:script>
   <!-- 7. Validation (check) flows -->
   <flow name="check-valid-flow">
     <set-payload value='{"id":"ORD-1","amount":42}' mimeType="application/json"/>
-    <lina:check config-ref="lina-wasm-config"
+    <lina:check config-ref="lina-config"
                 scriptResource="lina/validate-order.lina"/>
   </flow>
 
   <flow name="check-invalid-no-fail-flow">
     <set-payload value='{"id":"ORD-1","amount":"not-a-number"}' mimeType="application/json"/>
-    <lina:check config-ref="lina-wasm-config"
+    <lina:check config-ref="lina-config"
                 scriptResource="lina/validate-order.lina"
                 failOnError="false"/>
   </flow>
 
   <flow name="check-invalid-fail-flow">
     <set-payload value='{"id":"ORD-1","amount":"not-a-number"}' mimeType="application/json"/>
-    <lina:check config-ref="lina-wasm-config"
+    <lina:check config-ref="lina-config"
                 scriptResource="lina/validate-order.lina"
                 failOnError="true"/>
   </flow>
 
   <flow name="check-compile-only-flow">
-    <lina:check config-ref="lina-wasm-config"
+    <lina:check config-ref="lina-config"
                 scriptResource="lina/orders.lina"
                 compileOnly="true"/>
   </flow>
@@ -178,7 +177,7 @@ payload filter (item) -> item.amount >= 50]]></lina:script>
   <!-- 8. Error mapping flows (LINA:SYNTAX, LINA:LIMIT_EXCEEDED) -->
   <flow name="syntax-error-flow">
     <set-payload value='{}' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[%lina 0.1
 output application/json
 ---
@@ -200,7 +199,7 @@ recurse(50)]]></lina:script>
   <!-- 9. 0.1.0-rc2 stdlib showcase inside Mule 4 -->
   <flow name="stdlib-rc2-flow">
     <set-payload value='{"user_name":"  Ada  Lovelace ","card":"4111111111114242","email":"ada@example.org","meta":{"ship_city":"Graz","note":null}}' mimeType="application/json"/>
-    <lina:transform config-ref="lina-wasm-config">
+    <lina:transform config-ref="lina-config">
       <lina:script><![CDATA[%lina 0.1
 output application/json
 import * from lina::util::Values
@@ -218,4 +217,22 @@ import * from lina::util::Validate
     <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
   </flow>
 
+  <flow name="validate-then-transform-flow">
+    <set-payload value='{"id":"ORD-42","amount":100}' mimeType="application/json"/>
+    <lina:check config-ref="lina-config" scriptResource="lina/validate-order.lina" target="validation"/>
+    <lina:transform config-ref="lina-config">
+      <lina:script><![CDATA[%lina 0.1
+output application/json
+import applyTax from lib::pricing
+---
+{totalWithTax: applyTax(payload.amount, 0.20)}]]></lina:script>
+    </lina:transform>
+    <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
+  </flow>
+
+  <flow name="output-limit-flow">
+    <lina:transform config-ref="lina-limited-config">
+      <lina:script><![CDATA[1 to 100]]></lina:script>
+    </lina:transform>
+  </flow>
 </mule>

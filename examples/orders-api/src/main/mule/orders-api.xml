@@ -19,7 +19,7 @@
 
   <flow name="process-orders-flow">
     <http:listener doc:name="Listener" config-ref="HTTP_Listener_config" path="/orders"/>
-    <lina:check doc:name="Validate Order" config-ref="Lina_Config" scriptResource="lina/validate-order.lina"/>
+    <lina:check doc:name="Validate Order" target="validation" config-ref="Lina_Config" scriptResource="lina/validate-order.lina"/>
     <lina:transform doc:name="Transform Order" config-ref="Lina_Config">
       <lina:script><![CDATA[%lina 0.1
 output application/json

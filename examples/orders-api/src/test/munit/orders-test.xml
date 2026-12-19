@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+        http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+  <munit:config name="orders-test"/>
+  <munit:test name="orders-valid-returns-taxed-total-test">
+    <munit:execution>
+      <munit:set-event>
+        <munit:payload value='#[output application/json --- { orderId: "A1", subtotal: 100, customer: {first_name: "Ada"} }]' mediaType="application/json"/>
+      </munit:set-event>
+      <flow-ref name="process-orders-flow"/>
+    </munit:execution>
+    <munit:validation>
+      <munit-tools:assert-that expression="#[output application/java --- {id: payload.orderId, name: payload.customer.firstName, total: payload.totalWithTax}]" is="#[MunitTools::equalTo({id: 'A1', name: 'Ada', total: 120})]" message="A valid order should retain its ID and return the normalized customer and total including tax"/>
+    </munit:validation>
+  </munit:test>
+  <munit:test name="orders-invalid-rejects-nonnumeric-price-test" expectedErrorType="LINA:TYPE_ERROR">
+    <munit:execution>
+      <munit:set-event>
+        <munit:payload value='#[output application/json --- {orderId: "A2", subtotal: "bad", customer: {}}]' mediaType="application/json"/>
+      </munit:set-event>
+      <flow-ref name="process-orders-flow"/>
+    </munit:execution>
+  </munit:test>
+</mule>

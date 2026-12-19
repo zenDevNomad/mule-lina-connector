@@ -18,7 +18,7 @@ public class LinaLimitOptions {
     @Parameter
     @Optional(defaultValue = "30000")
     @DisplayName("Execution Timeout (ms)")
-    @Summary("Maximum wall-clock milliseconds for compiling or running a script (0 = no limit).")
+    @Summary("Execution time limit in milliseconds. The worker request timeout applies independently.")
     @Example("30000")
     @Placement(tab = TAB, order = 1)
     private long timeoutMs = 30000L;
@@ -26,7 +26,7 @@ public class LinaLimitOptions {
     @Parameter
     @Optional(defaultValue = "67108864")
     @DisplayName("Max Memory (bytes)")
-    @Summary("Maximum heap bytes a single evaluation may allocate (default 64 MiB; 0 = unlimited).")
+    @Summary("Heap budget for a single evaluation in bytes. Defaults to 64 MiB. Zero disables this limit.")
     @Example("67108864")
     @Placement(tab = TAB, order = 2)
     private long maxMemoryBytes = 67108864L;

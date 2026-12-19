@@ -9,33 +9,32 @@ import org.mule.runtime.extension.api.annotation.param.display.Placement;
 import org.mule.runtime.extension.api.annotation.param.display.Summary;
 
 /**
- * Settings for the optional native {@code lina serve} worker pool backend.
- * Ignored when {@code backend="WASM"}.
+ * Settings for the process-isolated native {@code lina serve} worker pool.
  */
 public class LinaServeOptions {
 
-    public static final String TAB = "Serve Backend";
+    public static final String TAB = "Worker Pool";
 
     @Parameter
-    @Optional(defaultValue = "lina")
-    @DisplayName("Lina Binary Path")
-    @Summary("Executable name on PATH or absolute path to the native 'lina' binary.")
-    @Example("/usr/local/bin/lina")
+    @Optional
+    @DisplayName("Lina Binary Path Override")
+    @Summary("Optional absolute path to a native 'lina' binary. Leave empty to automatically use the bundled native runtime packaged inside the connector.")
+    @Example("/opt/lina/bin/lina")
     @Placement(tab = TAB, order = 1)
-    private String serveBinary = "lina";
+    private String serveBinary;
 
     @Parameter
-    @Optional(defaultValue = "2")
+    @Optional(defaultValue = "4")
     @DisplayName("Worker Pool Size")
-    @Summary("Number of pooled native 'lina serve' worker processes.")
+    @Summary("Number of process-isolated native 'lina serve' worker processes.")
     @Example("4")
     @Placement(tab = TAB, order = 2)
-    private int servePoolSize = 2;
+    private int servePoolSize = 4;
 
     @Parameter
     @Optional(defaultValue = "30000")
     @DisplayName("Worker Request Timeout (ms)")
-    @Summary("Hard timeout before an unresponsive 'lina serve' worker is killed and replaced.")
+    @Summary("Hard timeout before an unresponsive worker is killed and replaced automatically.")
     @Example("30000")
     @Placement(tab = TAB, order = 3)
     private long serveRequestTimeoutMs = 30000L;
@@ -51,15 +50,15 @@ public class LinaServeOptions {
     @Parameter
     @Optional(defaultValue = "1")
     @DisplayName("Worker Crash Retries")
-    @Summary("Number of times a request is retried on a fresh worker if the worker crashes.")
+    @Summary("Crash retries for replayable requests. Streamed requests are never replayed.")
     @Example("1")
     @Placement(tab = TAB, order = 5)
     private int serveRetries = 1;
 
     @Parameter
     @Optional
-    @DisplayName("Native Module Directories")
-    @Summary("Filesystem directories passed via --path to 'lina serve' workers for module imports.")
+    @DisplayName("Additional Module Directories")
+    @Summary("Optional filesystem directories passed via --path to workers for module imports (in addition to application resources).")
     @Placement(tab = TAB, order = 6)
     private List<String> serveModuleDirectories;
 

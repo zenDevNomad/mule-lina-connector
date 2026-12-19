@@ -1,23 +1,14 @@
 package de.ralsr.lina.mule.internal;
 
-import de.ralsr.lina.Backend;
-import de.ralsr.lina.Lina;
-import de.ralsr.lina.LinaEngine;
-import de.ralsr.lina.LinaLimits;
-import de.ralsr.lina.LinaModuleResolver;
-import de.ralsr.lina.LinaRunOptions;
-import de.ralsr.lina.LinaScript;
-import de.ralsr.lina.mule.api.LinaBackendType;
-import de.ralsr.lina.mule.api.LinaErrorType;
 import de.ralsr.lina.mule.api.LinaLanguageOptions;
 import de.ralsr.lina.mule.api.LinaLimitOptions;
 import de.ralsr.lina.mule.api.LinaServeOptions;
 import de.ralsr.lina.serve.LinaServePool;
 import de.ralsr.lina.serve.ServeRunOptions;
 import de.ralsr.lina.serve.ServeScript;
-import java.io.File;
-import java.net.URISyntaxException;
-import java.net.URL;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -27,7 +18,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.inject.Inject;
 import org.mule.runtime.api.component.ConfigurationProperties;
 import org.mule.runtime.api.lifecycle.Disposable;
@@ -42,15 +34,14 @@ import org.mule.runtime.extension.api.annotation.param.display.DisplayName;
 import org.mule.runtime.extension.api.annotation.param.display.Example;
 import org.mule.runtime.extension.api.annotation.param.display.Placement;
 import org.mule.runtime.extension.api.annotation.param.display.Summary;
-import org.mule.runtime.extension.api.exception.ModuleException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Shared Lina connector configuration ({@code <lina:config>}).
  *
- * <p>Manages the Lina runtime ({@link LinaEngine} on Chicory WASM or
- * {@link LinaServePool} on native {@code lina serve} workers), compiled script
+ * <p>Manages the process-isolated native {@link LinaServePool} worker cluster
+ * (using the bundled native {@code lina} binary by default), compiled script
  * LRU cache, classpath module resolution, and Mule {@link ConfigurationProperties}
  * bridging for {@code lina::Runtime::prop(...)}.
  */
@@ -59,37 +50,31 @@ import org.slf4j.LoggerFactory;
 public class LinaConfiguration implements Initialisable, Disposable {
 
     private static final Logger LOG = LoggerFactory.getLogger(LinaConfiguration.class);
+    private static final Pattern PROP_CALL_PATTERN = Pattern.compile("\\bprop\\s*\\(\\s*[\"']([^\"']+)[\"']\\s*\\)");
 
     @Inject
     private ConfigurationProperties configurationProperties;
 
     @Parameter
-    @Optional(defaultValue = "WASM")
-    @DisplayName("Execution Backend")
-    @Summary("WASM runs pure-Java WebAssembly inside the Mule JVM (zero native binaries). SERVE runs a pooled native 'lina serve' worker cluster.")
-    @Placement(order = 1)
-    private LinaBackendType backend = LinaBackendType.WASM;
-
-    @Parameter
     @Optional
-    @DisplayName("Module Classpath Prefixes")
-    @Summary("Optional classpath subfolders searched for Lina module imports. Defaults to the classpath root (src/main/resources) first — matching DataWeave — with 'lina/' as fallback.")
+    @DisplayName("Module Paths")
+    @Summary("Application resource directories searched for module imports. Defaults to the application root, then lina/.")
     @Example("modules")
-    @Placement(order = 2)
+    @Placement(order = 1)
     private List<String> modulePaths;
 
     @Parameter
     @Optional(defaultValue = "true")
     @DisplayName("Resolve Mule Properties")
     @Summary("Allow scripts calling lina::Runtime::prop(name) to resolve Mule application configuration properties.")
-    @Placement(order = 3)
+    @Placement(order = 2)
     private boolean resolveMuleProperties = true;
 
     @Parameter
     @Optional
     @DisplayName("Default Script Properties")
     @Summary("Static key/value properties exposed to lina::Runtime::prop(name) and lina::Runtime::props().")
-    @Placement(order = 4)
+    @Placement(order = 3)
     private Map<String, String> defaultProperties;
 
     @ParameterGroup(name = LinaLanguageOptions.TAB)
@@ -101,11 +86,35 @@ public class LinaConfiguration implements Initialisable, Disposable {
     @ParameterGroup(name = LinaServeOptions.TAB)
     private LinaServeOptions serveOptions = new LinaServeOptions();
 
-    private volatile LinaEngine wasmEngine;
     private volatile LinaServePool servePool;
-    private Map<String, LinaScript> wasmCache;
-    private Map<String, ServeScript> serveCache;
+    private final Map<String, CachedScript> scriptCache = new LinkedHashMap<>(16, 0.75f, true);
     private Instant parsedFixedClock;
+    private LinaBinaryResolver worker;
+
+    // The cache and each active event own one reference. Eviction must not
+    // release a handle still in use by another Mule event.
+    static final class CachedScript implements AutoCloseable {
+        final ServeScript script;
+        final Set<String> referencedPropertyKeys;
+        private int references = 1;
+
+        CachedScript(ServeScript script) {
+            this.script = script;
+            this.referencedPropertyKeys = extractReferencedPropertyKeys(script.source());
+        }
+
+        synchronized CachedScript retain() {
+            references++;
+            return this;
+        }
+
+        @Override
+        public synchronized void close() {
+            if (--references == 0) {
+                script.close();
+            }
+        }
+    }
 
     @Override
     public void initialise() throws InitialisationException {
@@ -117,9 +126,6 @@ public class LinaConfiguration implements Initialisable, Disposable {
         }
         if (serveOptions == null) {
             serveOptions = new LinaServeOptions();
-        }
-        if (backend == null) {
-            backend = LinaBackendType.WASM;
         }
 
         String clockIso = languageOptions.getFixedClockIso();
@@ -133,293 +139,117 @@ public class LinaConfiguration implements Initialisable, Disposable {
             }
         }
 
-        int cacheCapacity = Math.max(1, limitOptions.getScriptCacheSize());
-        List<String> prefixes = effectiveModulePrefixes();
-
-        if (backend == LinaBackendType.WASM) {
-            wasmCache = createLruCache(cacheCapacity, LinaScript::close);
-            LinaEngine.Builder builder = Lina.builder()
-                    .backend(Backend.WASM)
-                    .moduleResolver(createDynamicClasspathResolver(prefixes));
-            wasmEngine = builder.build();
-            LOG.info("Initialized Mule Lina connector with pure-Java WASM backend (modulePrefixes={}, cacheSize={})",
-                    prefixes, cacheCapacity);
-        } else {
-            serveCache = createLruCache(cacheCapacity, ServeScript::close);
-            servePool = startServePool(prefixes, cacheCapacity);
-            LOG.info("Initialized Mule Lina connector with native SERVE backend (binary={}, poolSize={})",
-                    serveOptions.getServeBinary(), serveOptions.getServePoolSize());
-        }
-    }
-
-    private LinaServePool startServePool(List<String> prefixes, int cacheCapacity) throws InitialisationException {
         try {
-            LinaServePool.Builder builder = LinaServePool.builder()
-                    .binary(serveOptions.getServeBinary() != null && !serveOptions.getServeBinary().isBlank()
-                            ? serveOptions.getServeBinary().trim()
-                            : "lina")
-                    .size(Math.max(1, serveOptions.getServePoolSize()))
-                    .requestTimeout(Duration.ofMillis(Math.max(1000L, serveOptions.getServeRequestTimeoutMs())))
-                    .borrowTimeout(Duration.ofMillis(Math.max(0L, serveOptions.getServeBorrowTimeoutMs())))
-                    .retries(Math.max(0, serveOptions.getServeRetries()))
-                    .scriptCacheSize(cacheCapacity);
-
-            List<String> args = new ArrayList<>();
-            if (languageOptions.isUntrusted()) {
-                args.add("--untrusted");
-            }
-            if (limitOptions.getMaxMemoryBytes() > 0) {
-                args.add("--max-memory");
-                args.add(String.valueOf(limitOptions.getMaxMemoryBytes()));
-            }
-            if (limitOptions.getMaxOutputBytes() > 0) {
-                args.add("--max-output-bytes");
-                args.add(String.valueOf(limitOptions.getMaxOutputBytes()));
-            }
-            if (limitOptions.getMaxJsonDepth() > 0) {
-                args.add("--max-json-depth");
-                args.add(String.valueOf(limitOptions.getMaxJsonDepth()));
-            }
-
-            Set<String> dirs = new LinkedHashSet<>();
-            if (serveOptions.getServeModuleDirectories() != null) {
-                for (String dir : serveOptions.getServeModuleDirectories()) {
-                    if (dir != null && !dir.isBlank()) {
-                        dirs.add(dir.trim());
-                    }
-                }
-            }
-            // Automatically expose local classpath module folders (useful in Studio, ACB, and MUnit/tests)
-            for (String prefix : prefixes) {
-                for (File dir : resolveClasspathDirs(prefix)) {
-                    if (dir.isDirectory()) {
-                        dirs.add(dir.getAbsolutePath());
-                    }
-                }
-            }
-            for (String dir : dirs) {
-                args.add("--path");
-                args.add(dir);
-            }
-            if (!args.isEmpty()) {
-                builder.args(args.toArray(new String[0]));
-            }
-            return builder.build();
-        } catch (RuntimeException e) {
+            worker = LinaBinaryResolver.resolve(serveOptions.getServeBinary());
+            servePool = startServePool(worker.path().toString());
+            LOG.info("Initialized Lina with {} worker processes using {}", servePool.size(), worker.path());
+        } catch (IOException | RuntimeException e) {
+            dispose();
             throw new InitialisationException(e, this);
         }
     }
 
-    private static List<File> resolveClasspathDirs(String prefix) {
-        String normalized = prefix == null ? "" : prefix.replaceAll("^/+|/+$", "");
-        List<File> dirs = new ArrayList<>();
-        Set<ClassLoader> loaders = new LinkedHashSet<>();
-        ClassLoader tccl = Thread.currentThread().getContextClassLoader();
-        if (tccl != null) {
-            loaders.add(tccl);
-        }
-        loaders.add(LinaConfiguration.class.getClassLoader());
-        for (ClassLoader loader : loaders) {
-            try {
-                var urls = loader.getResources(normalized);
-                while (urls.hasMoreElements()) {
-                    URL url = urls.nextElement();
-                    if ("file".equalsIgnoreCase(url.getProtocol())) {
-                        try {
-                            dirs.add(new File(url.toURI()));
-                        } catch (URISyntaxException ignored) {
-                            // Ignore malformed URI
-                        }
-                    }
-                }
-            } catch (java.io.IOException ignored) {
-                // Ignore loader enumeration errors
-            }
-        }
-        return dirs;
-    }
+    private LinaServePool startServePool(String binaryPath) {
+        LinaServePool.Builder builder = LinaServePool.builder()
+                .binary(binaryPath)
+                .env("LINA_PATH", "") // Use only module roots configured for this application.
+                .size(Math.max(1, serveOptions.getServePoolSize()))
+                .requestTimeout(Duration.ofMillis(Math.max(1000L, serveOptions.getServeRequestTimeoutMs())))
+                .borrowTimeout(Duration.ofMillis(Math.max(0L, serveOptions.getServeBorrowTimeoutMs())))
+                .retries(Math.max(0, serveOptions.getServeRetries()));
 
-    private static LinaModuleResolver createDynamicClasspathResolver(List<String> prefixes) {
-        String[] arr = prefixes.toArray(new String[0]);
-        return path -> {
-            ClassLoader tccl = Thread.currentThread().getContextClassLoader();
-            if (tccl != null) {
-                var resolved = LinaModuleResolver.classpath(tccl, arr).resolve(path);
-                if (resolved != null) {
-                    return resolved;
+        List<String> args = new ArrayList<>();
+        if (languageOptions.isUntrusted()) {
+            args.add("--untrusted");
+        }
+        if (limitOptions.getMaxMemoryBytes() > 0) {
+            args.add("--max-memory");
+            args.add(String.valueOf(limitOptions.getMaxMemoryBytes()));
+        }
+        if (limitOptions.getMaxOutputBytes() > 0) {
+            args.add("--max-output-size");
+            args.add(String.valueOf(limitOptions.getMaxOutputBytes()));
+        }
+        if (limitOptions.getMaxJsonDepth() > 0) {
+            args.add("--max-json-depth");
+            args.add(String.valueOf(limitOptions.getMaxJsonDepth()));
+        }
+
+        Set<String> dirs = new LinkedHashSet<>();
+        if (serveOptions.getServeModuleDirectories() != null) {
+            for (String dir : serveOptions.getServeModuleDirectories()) {
+                if (dir != null && !dir.isBlank()) {
+                    dirs.add(dir.trim());
                 }
             }
-            return LinaModuleResolver.classpath(LinaConfiguration.class.getClassLoader(), arr).resolve(path);
-        };
+        }
+        // A packaged Mule app expands src/main/resources directly under app.home.
+        // Its plugin classloader may only expose individual files, not directories.
+        String home = resolveMuleProperty("app.home");
+        if (home != null && !home.isBlank()) {
+            Path root = Path.of(home).toAbsolutePath().normalize();
+            for (String prefix : effectiveModulePrefixes()) {
+                Path directory = root.resolve(prefix).normalize();
+                if (!directory.startsWith(root)) {
+                    throw new IllegalArgumentException("Module path must be inside the application: " + prefix);
+                }
+                if (Files.isDirectory(directory)) {
+                    dirs.add(directory.toString());
+                }
+            }
+        }
+        for (String dir : dirs) {
+            args.add("--path");
+            args.add(dir);
+        }
+        if (!args.isEmpty()) {
+            builder.args(args.toArray(new String[0]));
+        }
+        return builder.build();
     }
 
     private List<String> effectiveModulePrefixes() {
-        List<String> result = new ArrayList<>();
-        if (modulePaths != null && !modulePaths.isEmpty()) {
-            for (String p : modulePaths) {
-                if (p != null) {
-                    result.add(p.trim());
-                }
-            }
-        } else {
-            // Default to classpath root (src/main/resources) first — matching DataWeave — with 'lina/' fallback.
-            result.add("");
-            result.add("lina");
-        }
-        return result;
-    }
-
-    private static <V> Map<String, V> createLruCache(int maxSize, java.util.function.Consumer<V> onEvict) {
-        return Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
-            private static final long serialVersionUID = 1L;
-
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, V> eldest) {
-                if (size() > maxSize) {
-                    try {
-                        onEvict.accept(eldest.getValue());
-                    } catch (RuntimeException ignored) {
-                        // Ignore cleanup errors on evicted script
-                    }
-                    return true;
-                }
-                return false;
-            }
-        });
+        return modulePaths == null || modulePaths.isEmpty() ? List.of("", "lina") : modulePaths;
     }
 
     @Override
     public void dispose() {
-        if (wasmCache != null) {
-            synchronized (wasmCache) {
-                for (LinaScript script : wasmCache.values()) {
-                    try {
-                        script.close();
-                    } catch (RuntimeException ignored) {
-                        // Best-effort cleanup
-                    }
-                }
-                wasmCache.clear();
-            }
+        synchronized (scriptCache) {
+            scriptCache.values().forEach(CachedScript::close);
+            scriptCache.clear();
         }
-        if (wasmEngine != null) {
-            try {
-                wasmEngine.close();
-            } catch (RuntimeException ignored) {
-                // Best-effort cleanup
-            }
-            wasmEngine = null;
-        }
-        if (serveCache != null) {
-            synchronized (serveCache) {
-                for (ServeScript script : serveCache.values()) {
-                    try {
-                        script.close();
-                    } catch (RuntimeException ignored) {
-                        // Best-effort cleanup
-                    }
-                }
-                serveCache.clear();
-            }
-        }
-        if (servePool != null) {
-            try {
+        try {
+            if (servePool != null) {
                 servePool.close();
-            } catch (RuntimeException ignored) {
-                // Best-effort cleanup
+                servePool = null;
             }
-            servePool = null;
-        }
-    }
-
-    LinaScript getOrCompileWasm(LinaScriptPreparer.PreparedScript prepared, Long timeoutOverrideMs, Long maxMemoryOverrideBytes) {
-        LinaScript cached = wasmCache.get(prepared.cacheKey());
-        if (cached != null) {
-            return cached;
-        }
-        LinaLimits compileLimits = buildLimits(timeoutOverrideMs, maxMemoryOverrideBytes);
-        LinaScript compiled = wasmEngine.compile(prepared.source(), prepared.scriptName(), compileLimits);
-        synchronized (wasmCache) {
-            LinaScript existing = wasmCache.get(prepared.cacheKey());
-            if (existing != null) {
-                compiled.close();
-                return existing;
+        } finally {
+            if (worker != null) {
+                worker.close();
+                worker = null;
             }
-            wasmCache.put(prepared.cacheKey(), compiled);
-            return compiled;
         }
     }
 
-    ServeScript getOrCompileServe(LinaScriptPreparer.PreparedScript prepared) {
-        ServeScript cached = serveCache.get(prepared.cacheKey());
-        if (cached != null && !cached.isClosed()) {
-            return cached;
-        }
-        ServeScript compiled = servePool.compile(prepared.source(), prepared.scriptName());
-        synchronized (serveCache) {
-            ServeScript existing = serveCache.get(prepared.cacheKey());
-            if (existing != null && !existing.isClosed()) {
-                compiled.close();
-                return existing;
+    CachedScript getOrCompile(LinaScriptPreparer.PreparedScript prepared) {
+        synchronized (scriptCache) {
+            CachedScript entry = scriptCache.computeIfAbsent(prepared.cacheKey(),
+                    key -> new CachedScript(servePool.compile(prepared.source(), prepared.scriptName())));
+            if (scriptCache.size() > Math.max(1, limitOptions.getScriptCacheSize())) {
+                var entries = scriptCache.values().iterator();
+                CachedScript oldest = entries.next();
+                entries.remove();
+                oldest.close();
             }
-            serveCache.put(prepared.cacheKey(), compiled);
-            return compiled;
+            return entry.retain();
         }
     }
 
-    LinaLimits buildLimits(Long timeoutOverrideMs, Long maxMemoryOverrideBytes) {
-        long timeout = timeoutOverrideMs != null ? timeoutOverrideMs : limitOptions.getTimeoutMs();
-        long maxMemory = maxMemoryOverrideBytes != null ? maxMemoryOverrideBytes : limitOptions.getMaxMemoryBytes();
-        LinaLimits.Builder builder = LinaLimits.builder()
-                .maxCallDepth(Math.max(0L, limitOptions.getMaxCallDepth()))
-                .maxSteps(Math.max(0L, limitOptions.getMaxSteps()))
-                .maxStringBytes(Math.max(0L, limitOptions.getMaxStringBytes()))
-                .maxCollectionLen(Math.max(0L, limitOptions.getMaxCollectionLen()))
-                .maxOutputBytes(Math.max(0L, limitOptions.getMaxOutputBytes()))
-                .maxJsonDepth(Math.max(0L, limitOptions.getMaxJsonDepth()))
-                .maxMemoryBytes(Math.max(0L, maxMemory));
-        if (timeout > 0) {
-            builder.timeout(Duration.ofMillis(timeout));
-        }
-        return builder.build();
-    }
-
-    LinaRunOptions buildWasmRunOptions(
-            String scriptName,
+    ServeRunOptions buildRunOptions(
+            Set<String> referencedPropertyKeys,
             Map<String, String> perCallProperties,
             Long timeoutOverrideMs,
-            Long maxMemoryOverrideBytes,
-            List<String> capturedLogs) {
-        LinaRunOptions.Builder builder = LinaRunOptions.builder()
-                .limits(buildLimits(timeoutOverrideMs, maxMemoryOverrideBytes))
-                .untrusted(languageOptions.isUntrusted())
-                .logger(LinaMuleBridge.createLogger(scriptName, capturedLogs));
-
-        if (languageOptions.getDefaultTimeZone() != null && !languageOptions.getDefaultTimeZone().isBlank()) {
-            builder.timeZone(languageOptions.getDefaultTimeZone().trim());
-        }
-        if (parsedFixedClock != null) {
-            builder.fixedClock(parsedFixedClock);
-        }
-        if (languageOptions.getRandomSeed() != null) {
-            builder.randomSeed(languageOptions.getRandomSeed());
-        }
-
-        Map<String, String> mergedProps = mergeProperties(perCallProperties);
-        if (!mergedProps.isEmpty()) {
-            builder.properties(mergedProps);
-        }
-
-        if (resolveMuleProperties && !languageOptions.isUntrusted()) {
-            builder.propertyResolver(createMulePropertyResolver());
-        }
-
-        return builder.build();
-    }
-
-    ServeRunOptions buildServeRunOptions(
-            Map<String, String> perCallProperties,
-            Long timeoutOverrideMs) {
+            Long maxMemoryOverrideBytes) {
         ServeRunOptions.Builder builder = ServeRunOptions.builder();
         long timeout = timeoutOverrideMs != null ? timeoutOverrideMs : limitOptions.getTimeoutMs();
         if (timeout > 0) {
@@ -437,6 +267,16 @@ public class LinaConfiguration implements Initialisable, Disposable {
         if (limitOptions.getMaxCollectionLen() > 0) {
             builder.maxCollectionLen(limitOptions.getMaxCollectionLen());
         }
+        if (limitOptions.getMaxOutputBytes() > 0) {
+            builder.maxOutputBytes(limitOptions.getMaxOutputBytes());
+        }
+        if (limitOptions.getMaxJsonDepth() > 0) {
+            builder.maxJsonDepth(limitOptions.getMaxJsonDepth());
+        }
+        long maxMemory = maxMemoryOverrideBytes != null ? maxMemoryOverrideBytes : limitOptions.getMaxMemoryBytes();
+        if (maxMemory > 0) {
+            builder.maxMemoryBytes(maxMemory);
+        }
         if (languageOptions.getDefaultTimeZone() != null && !languageOptions.getDefaultTimeZone().isBlank()) {
             builder.timeZone(languageOptions.getDefaultTimeZone().trim());
         }
@@ -446,13 +286,23 @@ public class LinaConfiguration implements Initialisable, Disposable {
         if (languageOptions.getRandomSeed() != null) {
             builder.randomSeed(languageOptions.getRandomSeed());
         }
-        Map<String, String> mergedProps = mergeProperties(perCallProperties);
+        Map<String, String> mergedProps = mergeProperties(referencedPropertyKeys, perCallProperties);
         mergedProps.forEach(builder::property);
         return builder.build();
     }
 
-    private Map<String, String> mergeProperties(Map<String, String> perCallProperties) {
+    private Map<String, String> mergeProperties(
+            Set<String> referencedPropertyKeys,
+            Map<String, String> perCallProperties) {
         Map<String, String> merged = new LinkedHashMap<>();
+        if (resolveMuleProperties && !languageOptions.isUntrusted() && referencedPropertyKeys != null) {
+            for (String key : referencedPropertyKeys) {
+                String val = resolveMuleProperty(key);
+                if (val != null) {
+                    merged.put(key, val);
+                }
+            }
+        }
         if (defaultProperties != null) {
             defaultProperties.forEach((k, v) -> {
                 if (k != null && v != null) {
@@ -470,33 +320,31 @@ public class LinaConfiguration implements Initialisable, Disposable {
         return merged;
     }
 
-    private Function<String, String> createMulePropertyResolver() {
+    private String resolveMuleProperty(String key) {
         ConfigurationProperties props = this.configurationProperties;
-        return key -> {
-            if (props != null) {
-                try {
-                    java.util.Optional<String> resolved = props.resolveStringProperty(key);
-                    if (resolved.isPresent()) {
-                        return resolved.get();
-                    }
-                } catch (RuntimeException ignored) {
-                    // Fall through to system property lookup
+        if (props != null) {
+            try {
+                java.util.Optional<String> resolved = props.resolveStringProperty(key);
+                if (resolved.isPresent()) {
+                    return resolved.get();
                 }
+            } catch (RuntimeException ignored) {
+                // Fall through to system property lookup
             }
-            return System.getProperty(key);
-        };
-    }
-
-    void requireWasmForStreaming() {
-        if (backend != LinaBackendType.WASM) {
-            throw new ModuleException(
-                    "Streaming transformations require backend=\"WASM\" (constant-memory streaming is provided by the in-process WebAssembly runtime).",
-                    LinaErrorType.BACKEND);
         }
+        return System.getProperty(key);
     }
 
-    LinaBackendType getBackend() {
-        return backend;
+    private static Set<String> extractReferencedPropertyKeys(String source) {
+        if (source == null || !source.contains("prop")) {
+            return Set.of();
+        }
+        Set<String> keys = new LinkedHashSet<>();
+        Matcher matcher = PROP_CALL_PATTERN.matcher(source);
+        while (matcher.find()) {
+            keys.add(matcher.group(1));
+        }
+        return keys.isEmpty() ? Set.of() : Collections.unmodifiableSet(keys);
     }
 
     LinaServePool getServePool() {

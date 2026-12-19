@@ -20,7 +20,7 @@ import org.mule.runtime.api.message.Message;
 
 /**
  * End-to-end functional tests running real Mule 4 flows against the Lina
- * connector's pure-Java WebAssembly (Chicory AOT) backend.
+ * connector's process-isolated bundled native worker pool (including streaming).
  */
 public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestCase {
 
@@ -42,7 +42,7 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
 
         LinaMetadata meta = (LinaMetadata) message.getAttributes().getValue();
         assertThat(meta, is(notNullValue()));
-        assertThat(meta.getBackend(), is("WASM"));
+        assertThat(meta.getBackend(), is("NATIVE"));
         assertThat(meta.getScriptName(), is("inline.lina"));
         assertThat(meta.isStreamed(), is(false));
         assertThat(meta.getOutputBytes(), greaterThan(0L));
@@ -89,7 +89,7 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
         String json2 = varString(second, "rawOutput");
 
         assertThat(json1, containsString("2026-06-01T12:00:00Z"));
-        assertThat(json1, containsString("\"env\": \"test-wasm\""));
+        assertThat(json1, containsString("\"env\": \"test-native\""));
         assertThat(json1, containsString("\"callOverride\": \"canary\""));
         // Deterministic seed + fixed clock produce byte-identical output across runs
         assertThat(json2, equalTo(json1));
@@ -111,7 +111,7 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
     }
 
     @Test
-    public void constantMemoryStreamTransformAndChaining() throws Exception {
+    public void streamTransformAndChaining() throws Exception {
         Event event = flowRunner("stream-transform-flow").run();
 
         String json = varString(event, "rawOutput");
@@ -180,6 +180,24 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
         try {
             flowRunner("limit-exceeded-flow").run();
             fail("Expected LINA:LIMIT_EXCEEDED error");
+        } catch (MuleException expected) {
+            assertThat(expected.getMessage(), containsString("LR010"));
+        }
+    }
+
+    @Test
+    public void checkTargetPreservesTheOrderForTheFollowingTransform() throws Exception {
+        Event event = flowRunner("validate-then-transform-flow").run();
+        LinaValidationResult result = (LinaValidationResult) event.getVariables().get("validation").getValue();
+        assertThat(result.isValid(), is(true));
+        assertThat(varString(event, "rawOutput"), containsString("\"totalWithTax\": 120"));
+    }
+
+    @Test
+    public void outputSizeIsEnforcedByTheWorker() throws Exception {
+        try {
+            flowRunner("output-limit-flow").run();
+            fail("Expected the configured output limit to reject the transform");
         } catch (MuleException expected) {
             assertThat(expected.getMessage(), containsString("LR010"));
         }

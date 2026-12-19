@@ -16,7 +16,7 @@
   <packaging>mule-extension</packaging>
 
   <name>Lina Connector - Mule 4</name>
-  <description>Mule 4 transformation connector powered by the Lina data transformation language (pure-Java WebAssembly + optional lina serve sidecar pool)</description>
+  <description>Process-isolated native Mule 4 transformation connector powered by the Lina data transformation language (bundled native lina serve worker pool with chunked input and output)</description>
 
   <licenses>
     <license>
@@ -31,9 +31,7 @@
     <maven.compiler.source>17</maven.compiler.source>
     <maven.compiler.target>17</maven.compiler.target>
     <maven.compiler.release>17</maven.compiler.release>
-    <chicory.version>1.7.5</chicory.version>
-    <lina.wasm.file>${project.basedir}/wasm/lina_capi.wasm</lina.wasm.file>
-    <mule.runtime.version>4.9.0</mule.runtime.version>
+    <min.mule.version>4.9.0</min.mule.version>
     <formatterConfigPath />
     <surefire.args.base>
       -Xmx2g
@@ -73,52 +71,45 @@
   </pluginRepositories>
 
   <dependencies>
-    <!-- Chicory pure-Java WebAssembly runtime (runs AOT-compiled Lina WASM bytecode with zero native libraries) -->
+    <!-- Mule's isolated functional runner resolves this descriptor from the local repository. -->
     <dependency>
-      <groupId>com.dylibso.chicory</groupId>
-      <artifactId>runtime</artifactId>
-      <version>${chicory.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>com.dylibso.chicory</groupId>
-      <artifactId>wasi</artifactId>
-      <version>${chicory.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>com.dylibso.chicory</groupId>
-      <artifactId>annotations</artifactId>
-      <version>${chicory.version}</version>
-      <scope>provided</scope>
+      <groupId>com.mulesoft.mule.distributions</groupId>
+      <artifactId>mule-runtime-apis-split-loader-bom</artifactId>
+      <version>${mule.version}</version>
+      <type>pom</type>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 
+  <!-- Only the benchmark runner needs Mule EE's Transform Message component. -->
+  <profiles>
+    <profile>
+      <id>benchmarks</id>
+      <activation>
+        <property>
+          <name>runMuleBench</name>
+          <value>true</value>
+        </property>
+      </activation>
+      <dependencies>
+        <dependency>
+          <groupId>com.mulesoft.mule.runtime</groupId>
+          <artifactId>mule-core-ee</artifactId>
+          <version>${mule.version}</version>
+          <scope>provided</scope>
+        </dependency>
+        <dependency>
+          <groupId>com.mulesoft.mule.runtime.modules</groupId>
+          <artifactId>mule-module-spring-config-ee</artifactId>
+          <version>${mule.version}</version>
+          <scope>provided</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+  </profiles>
+
   <build>
     <plugins>
-      <!--
-        Translate wasm/lina_capi.wasm into JVM bytecode at Maven build time.
-        Produces de.ralsr.lina.wasm.internal.LinaCapiModule so the Mule plugin JAR
-        is 100% pure Java 17 bytecode with no native binaries and no runtime codegen.
-      -->
-      <plugin>
-        <groupId>com.dylibso.chicory</groupId>
-        <artifactId>chicory-compiler-maven-plugin</artifactId>
-        <version>${chicory.version}</version>
-        <executions>
-          <execution>
-            <id>compile-lina-wasm</id>
-            <phase>generate-sources</phase>
-            <goals>
-              <goal>compile</goal>
-            </goals>
-            <configuration>
-              <wasmFile>${lina.wasm.file}</wasmFile>
-              <name>de.ralsr.lina.wasm.internal.LinaCapiModule</name>
-              <interpreterFallback>WARN</interpreterFallback>
-            </configuration>
-          </execution>
-        </executions>
-      </plugin>
-
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
@@ -133,6 +124,14 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <benchmark.muleVersion>${mule.version}</benchmark.muleVersion>
+            <benchmark.weaveVersion>${mule.weave.version}</benchmark.weaveVersion>
+            <benchmark.connectorVersion>${project.version}</benchmark.connectorVersion>
+            <app.home>${project.build.testOutputDirectory}</app.home>
+          </systemPropertyVariables>
+        </configuration>
         <dependencies>
           <dependency>
             <groupId>org.apache.maven.surefire</groupId>
