@@ -21,8 +21,8 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-      - run: mvn --batch-mode --no-transfer-progress clean install
-      - run: mvn --batch-mode --no-transfer-progress -f examples/orders-api/pom.xml clean package
+      - run: ./mvnw --batch-mode --no-transfer-progress clean install
+      - run: ./mvnw --batch-mode --no-transfer-progress -f examples/orders-api/pom.xml clean package
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mule-lina-connector

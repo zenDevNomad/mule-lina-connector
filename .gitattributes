@@ -1,3 +1,5 @@
+mvnw text eol=lf
+mvnw.cmd text eol=crlf
 src/main/resources/META-INF/lina-native/*/lina binary
 src/main/resources/META-INF/lina-native/*/lina.exe binary
 src/main/resources/META-INF/lina-native/*.html -diff

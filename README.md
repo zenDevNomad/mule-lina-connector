@@ -8,12 +8,15 @@ separate service or CLI installation is required.
 
 ## Try the orders app
 
-Use Java 17 and Maven 3.9. The connector declares Mule 4.9.0 as its minimum.
+Use Java 17 and the included Maven wrapper (`mvnw.cmd` on Windows). The
+wrapper downloads Maven 3.9.9 and checks its SHA-256 digest. The Mule extension
+plugin uses a resolver API that is missing in Maven 3.10.2.
+The connector declares Mule 4.9.0 as its minimum.
 The example runs MUnit on Mule 4.9.23. The connector tests use Mule 4.11.7.
 
 ```sh
-mvn clean install
-mvn -f examples/orders-api/pom.xml clean package
+./mvnw clean install
+./mvnw -f examples/orders-api/pom.xml clean package
 ```
 
 The first command installs the connector into your local Maven repository.
