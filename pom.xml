@@ -12,7 +12,7 @@
 
   <groupId>de.ralsr.lina</groupId>
   <artifactId>mule-lina-connector</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>mule-extension</packaging>
 
   <name>Lina Connector - Mule 4</name>

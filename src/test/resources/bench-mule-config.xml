@@ -76,7 +76,8 @@ output application/json indent=false
         <ee:set-payload><![CDATA[%dw 2.0
 output application/json indent=false
 ---
-((payload orderBy (o) -> -o.total)[0 to 99]) map (o) -> { id: o.id, region: o.region, total: o.total }]]></ee:set-payload>
+((payload map (o) -> { id: o.id, region: o.region, total: o.total })
+  orderBy (o) -> -o.total)[0 to 99]]]></ee:set-payload>
       </ee:message>
     </ee:transform>
   </flow>
@@ -86,8 +87,8 @@ output application/json indent=false
       <lina:script><![CDATA[%lina 0.1
 output application/json indent=false
 ---
-((payload orderBy (o) -> -o.total)[0 to 99])
-  map (o) -> { id: o.id, region: o.region, total: o.total }]]></lina:script>
+((payload map (o) -> { id: o.id, region: o.region, total: o.total })
+  orderBy (o) -> -o.total)[0 to 99]]]></lina:script>
     </lina:transform>
   </flow>
 
@@ -123,16 +124,19 @@ payload map (o) -> do {
     <ee:transform>
       <ee:message>
         <ee:set-payload><![CDATA[%dw 2.0
-output application/json indent=false
+input payload application/csv streaming=true
+output application/json indent=false, deferred=true
 ---
-(payload filter (r) -> r.active == "true" and (r.score as Number) >= 80) map (r) -> { id: r.id, region: r.region, score: r.score as Number }]]></ee:set-payload>
+(payload filter (r) -> r.active == "true" and (r.score as Number) >= 80)
+  map (r) -> { id: r.id, region: r.region, score: r.score as Number }]]></ee:set-payload>
       </ee:message>
     </ee:transform>
   </flow>
 
   <flow name="lina-csv-to-json">
-    <lina:transform config-ref="bench-lina">
+    <lina:transform streaming="true" config-ref="bench-lina">
       <lina:script><![CDATA[%lina 0.1
+input payload application/csv streaming=true
 output application/json indent=false
 ---
 (payload filter (r) -> r.active == "true" && (r.score as Number) >= 80)

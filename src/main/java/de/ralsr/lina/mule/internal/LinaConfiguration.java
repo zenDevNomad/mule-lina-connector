@@ -3,6 +3,7 @@ package de.ralsr.lina.mule.internal;
 import de.ralsr.lina.mule.api.LinaLanguageOptions;
 import de.ralsr.lina.mule.api.LinaLimitOptions;
 import de.ralsr.lina.mule.api.LinaServeOptions;
+import de.ralsr.lina.serve.JsonProjectionExecutor.Limits;
 import de.ralsr.lina.serve.LinaServePool;
 import de.ralsr.lina.serve.ServeRunOptions;
 import de.ralsr.lina.serve.ServeScript;
@@ -13,11 +14,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.inject.Inject;
@@ -25,6 +31,8 @@ import org.mule.runtime.api.component.ConfigurationProperties;
 import org.mule.runtime.api.lifecycle.Disposable;
 import org.mule.runtime.api.lifecycle.Initialisable;
 import org.mule.runtime.api.lifecycle.InitialisationException;
+import org.mule.runtime.api.scheduler.Scheduler;
+import org.mule.runtime.api.scheduler.SchedulerService;
 import org.mule.runtime.extension.api.annotation.Configuration;
 import org.mule.runtime.extension.api.annotation.Operations;
 import org.mule.runtime.extension.api.annotation.param.Optional;
@@ -86,9 +94,17 @@ public class LinaConfiguration implements Initialisable, Disposable {
     @ParameterGroup(name = LinaServeOptions.TAB)
     private LinaServeOptions serveOptions = new LinaServeOptions();
 
+    @Inject
+    SchedulerService schedulerService;
+
+    // Removing a queued operation claims its callback for execution, rejection or disposal.
+    private final Map<Runnable, Consumer<Throwable>> pending = Collections.synchronizedMap(new IdentityHashMap<>());
+    private Scheduler ioScheduler;
+    private Limits projectionLimits;
     private volatile LinaServePool servePool;
-    private final Map<String, CachedScript> scriptCache = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<LinaScriptPreparer.PreparedScript, CachedScript> scriptCache = new ConcurrentHashMap<>();
     private Instant parsedFixedClock;
+    private ServeRunOptions configuredOptions;
     private LinaBinaryResolver worker;
 
     // The cache and each active event own one reference. Eviction must not
@@ -96,21 +112,36 @@ public class LinaConfiguration implements Initialisable, Disposable {
     static final class CachedScript implements AutoCloseable {
         final ServeScript script;
         final Set<String> referencedPropertyKeys;
-        private int references = 1;
+        final Map<String, String> mediaTypes;
+        private final AtomicInteger references = new AtomicInteger(1);
+        private volatile long lastAccess = System.nanoTime();
 
         CachedScript(ServeScript script) {
             this.script = script;
+            Map<String, String> types = new LinkedHashMap<>();
+            for (ServeScript.Input input : script.inputs()) {
+                types.put(input.name(), input.mediaType());
+            }
+            this.mediaTypes = Collections.unmodifiableMap(types);
             this.referencedPropertyKeys = extractReferencedPropertyKeys(script.source());
         }
 
-        synchronized CachedScript retain() {
-            references++;
-            return this;
+        // An eviction may race the lookup. Never resurrect a released handle.
+        boolean retain() {
+            int count;
+            do {
+                count = references.get();
+                if (count == 0) {
+                    return false;
+                }
+            } while (!references.compareAndSet(count, count + 1));
+            lastAccess = System.nanoTime();
+            return true;
         }
 
         @Override
-        public synchronized void close() {
-            if (--references == 0) {
+        public void close() {
+            if (references.decrementAndGet() == 0) {
                 script.close();
             }
         }
@@ -128,6 +159,7 @@ public class LinaConfiguration implements Initialisable, Disposable {
             serveOptions = new LinaServeOptions();
         }
 
+        parsedFixedClock = null;
         String clockIso = languageOptions.getFixedClockIso();
         if (clockIso != null && !clockIso.isBlank()) {
             try {
@@ -140,8 +172,15 @@ public class LinaConfiguration implements Initialisable, Disposable {
         }
 
         try {
+            // Only reuse these immutable settings for calls with no property
+            // resolution or overrides. Rebuild them on reinitialization.
+            configuredOptions = options(Set.of(), null, null, null);
+            projectionLimits = limits(null, null);
             worker = LinaBinaryResolver.resolve(serveOptions.getServeBinary());
             servePool = startServePool(worker.path().toString());
+            synchronized (pending) {
+                ioScheduler = schedulerService.ioScheduler();
+            }
             LOG.info("Initialized Lina with {} worker processes using {}", servePool.size(), worker.path());
         } catch (IOException | RuntimeException e) {
             dispose();
@@ -214,6 +253,24 @@ public class LinaConfiguration implements Initialisable, Disposable {
 
     @Override
     public void dispose() {
+        Scheduler scheduler;
+        List<Consumer<Throwable>> cancelled;
+        synchronized (pending) {
+            scheduler = ioScheduler;
+            ioScheduler = null;
+            cancelled = List.copyOf(pending.values());
+            pending.clear();
+        }
+        for (var reject : cancelled) {
+            try {
+                reject.accept(new RejectedExecutionException("Lina configuration disposed"));
+            } catch (Throwable failure) {
+                LOG.warn("Failed to notify a cancelled Lina operation", failure);
+            }
+        }
+        if (scheduler != null) {
+            scheduler.stop();
+        }
         synchronized (scriptCache) {
             scriptCache.values().forEach(CachedScript::close);
             scriptCache.clear();
@@ -231,18 +288,84 @@ public class LinaConfiguration implements Initialisable, Disposable {
         }
     }
 
-    CachedScript getOrCompile(LinaScriptPreparer.PreparedScript prepared) {
-        synchronized (scriptCache) {
-            CachedScript entry = scriptCache.computeIfAbsent(prepared.cacheKey(),
-                    key -> new CachedScript(servePool.compile(prepared.source(), prepared.scriptName())));
-            if (scriptCache.size() > Math.max(1, limitOptions.getScriptCacheSize())) {
-                var entries = scriptCache.values().iterator();
-                CachedScript oldest = entries.next();
-                entries.remove();
-                oldest.close();
+    void executeIo(Runnable task, Consumer<Throwable> reject) {
+        Scheduler scheduler;
+        synchronized (pending) {
+            scheduler = ioScheduler;
+            if (scheduler != null) {
+                pending.put(task, reject);
             }
-            return entry.retain();
         }
+        if (scheduler == null) {
+            reject.accept(new RejectedExecutionException("Lina configuration disposed"));
+            return;
+        }
+        try {
+            scheduler.execute(() -> {
+                if (pending.remove(task) != null) {
+                    task.run();
+                }
+            });
+        } catch (Throwable failure) {
+            // Inline execution may already have completed before execute throws.
+            if (pending.remove(task) != null) {
+                reject.accept(failure);
+            }
+        }
+    }
+
+    CachedScript getCachedIfPresent(LinaScriptPreparer.PreparedScript prepared) {
+        CachedScript entry = scriptCache.get(prepared);
+        return entry != null && entry.retain() ? entry : null;
+    }
+
+    CachedScript getOrCompile(LinaScriptPreparer.PreparedScript prepared) {
+        CachedScript hit = getCachedIfPresent(prepared);
+        if (hit != null) {
+            return hit;
+        }
+        // Only misses serialize. Scan for the LRU on eviction so a hit never
+        // has to reorder a shared list or wait behind a worker compilation.
+        synchronized (scriptCache) {
+            hit = getCachedIfPresent(prepared);
+            if (hit != null) {
+                return hit;
+            }
+            var entry = new CachedScript(servePool.compile(prepared.source(), prepared.scriptName()));
+            if (scriptCache.size() >= Math.max(1, limitOptions.getScriptCacheSize())) {
+                var oldest = scriptCache.entrySet().stream()
+                        .min(java.util.Comparator.comparingLong(e -> e.getValue().lastAccess)).orElseThrow();
+                scriptCache.remove(oldest.getKey()).close();
+            }
+            entry.retain();
+            scriptCache.put(prepared, entry);
+            return entry;
+        }
+    }
+
+    Limits projectionLimits(Long timeoutMs, Long maxMemoryBytes) {
+        return timeoutMs == null && maxMemoryBytes == null ? projectionLimits : limits(timeoutMs, maxMemoryBytes);
+    }
+
+    private Limits limits(Long timeoutMs, Long maxMemoryBytes) {
+        if (parsedFixedClock != null || languageOptions.getRandomSeed() != null || languageOptions.isUntrusted()
+                || !"UTC".equals(languageOptions.getDefaultTimeZone())) {
+            return null;
+        }
+        var options = limitOptions;
+        long timeout = timeoutMs != null ? timeoutMs : options.getTimeoutMs();
+        // A zero per-call override leaves the worker's command-line memory cap in force.
+        long memory = maxMemoryBytes != null && maxMemoryBytes > 0 ? maxMemoryBytes : options.getMaxMemoryBytes();
+        var defaults = Limits.defaults();
+        return new Limits(defaults.maxInlineBytes(),
+                (int) Math.min(defaults.maxOutputBytes(), positive(options.getMaxOutputBytes(), defaults.maxOutputBytes())),
+                (int) Math.min(Integer.MAX_VALUE, positive(options.getMaxJsonDepth(), defaults.maxJsonDepth())),
+                options.getMaxSteps(), options.getMaxCollectionLen(), options.getMaxStringBytes(),
+                memory, options.getMaxCallDepth(), timeout);
+    }
+
+    private static long positive(long configured, long otherwise) {
+        return configured > 0 ? configured : otherwise;
     }
 
     ServeRunOptions buildRunOptions(
@@ -250,6 +373,17 @@ public class LinaConfiguration implements Initialisable, Disposable {
             Map<String, String> perCallProperties,
             Long timeoutOverrideMs,
             Long maxMemoryOverrideBytes) {
+        if (configuredOptions != null && timeoutOverrideMs == null && maxMemoryOverrideBytes == null
+                && (perCallProperties == null || perCallProperties.isEmpty())
+                && (referencedPropertyKeys == null || referencedPropertyKeys.isEmpty())
+                && (defaultProperties == null || defaultProperties.isEmpty())) {
+            return configuredOptions;
+        }
+        return options(referencedPropertyKeys, perCallProperties, timeoutOverrideMs, maxMemoryOverrideBytes);
+    }
+
+    private ServeRunOptions options(Set<String> referencedPropertyKeys,
+            Map<String, String> perCallProperties, Long timeoutOverrideMs, Long maxMemoryOverrideBytes) {
         ServeRunOptions.Builder builder = ServeRunOptions.builder();
         long timeout = timeoutOverrideMs != null ? timeoutOverrideMs : limitOptions.getTimeoutMs();
         if (timeout > 0) {

@@ -11,12 +11,14 @@ import static org.junit.Assert.fail;
 
 import de.ralsr.lina.mule.api.LinaMetadata;
 import de.ralsr.lina.mule.api.LinaValidationResult;
+import java.util.List;
 import java.util.Map;
 import org.junit.Test;
 import org.mule.functional.junit4.MuleArtifactFunctionalTestCase;
 import org.mule.runtime.api.event.Event;
 import org.mule.runtime.api.exception.MuleException;
 import org.mule.runtime.api.message.Message;
+import org.mule.runtime.api.meta.model.operation.ExecutionType;
 
 /**
  * End-to-end functional tests running real Mule 4 flows against the Lina
@@ -27,6 +29,23 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
     @Override
     protected String getConfigFile() {
         return "test-mule-config.xml";
+    }
+
+    @Test
+    public void transformUsesACallbackAndCheckRemainsBlocking() {
+        var config = muleContext.getExtensionManager().getExtension("Lina").orElseThrow()
+                .getConfigurationModel("config").orElseThrow();
+        assertThat(config.getOperationModel("transform").orElseThrow().isBlocking(), is(false));
+        assertThat(config.getOperationModel("check").orElseThrow().getExecutionType(), is(ExecutionType.BLOCKING));
+    }
+
+    @Test
+    public void malformedJsonRaisesFormatError() throws Exception {
+        var extension = muleContext.getExtensionManager().getExtension("Lina").orElseThrow();
+        assertThat(extension.getErrorModels().stream().anyMatch(error ->
+                "LINA".equals(error.getNamespace()) && "FORMAT_ERROR".equals(error.getType())), is(true));
+        var event = flowRunner("malformed-json-flow").run();
+        assertThat(event.getMessage().getPayload().getValue(), is("LINA:FORMAT_ERROR"));
     }
 
     @Test
@@ -213,6 +232,17 @@ public class LinaConnectorFunctionalTestCase extends MuleArtifactFunctionalTestC
         assertThat(json, containsString("\"validEmail\": true"));
         assertThat(json, containsString("\"shipBy\": \"2026-06-08\""));
         assertThat(json, containsString("\"shipCity\": \"Graz\""));
+    }
+
+    @Test
+    public void explicitEventInputsAreResolvedEvenIfTheScriptDoesNotUseThem() throws Exception {
+        for (String flow : List.of("fail-optional-input", "fail-compile-override")) {
+            Event event = flowRunner(flow).run();
+            assertThat(flow, varString(event, "kind"), is("MULE:EXPRESSION"));
+        }
+        String json = varString(flowRunner("override-vars").run(), "rawOutput");
+        assertThat(json, containsString("\"currency\": \"eur\""));
+        assertThat(json, containsString("\"lang\": \"de\""));
     }
 
     private static String varString(Event event, String name) {

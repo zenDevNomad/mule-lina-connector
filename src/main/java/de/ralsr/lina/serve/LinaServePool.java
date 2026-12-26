@@ -11,9 +11,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.BlockingDeque;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,7 +61,7 @@ public final class LinaServePool implements AutoCloseable {
 
     private final LinaServeClient.Settings settings;
     private final Slot[] slots;
-    private final BlockingQueue<Slot> idle;
+    private final BlockingDeque<Slot> idle;
     private final Duration borrowTimeout;
     private final Duration initialBackoff;
     private final Duration maxBackoff;
@@ -98,7 +98,7 @@ public final class LinaServePool implements AutoCloseable {
             }
         };
         slots = new Slot[builder.size];
-        idle = new ArrayBlockingQueue<>(builder.size);
+        idle = new LinkedBlockingDeque<>(builder.size);
         try {
             for (int i = 0; i < slots.length; i++) {
                 slots[i] = new Slot(i);
@@ -343,7 +343,13 @@ public final class LinaServePool implements AutoCloseable {
         if (closed.get()) {
             stop(slot);
         }
-        idle.add(slot);
+        // Keep a lightly loaded pool on its warm workers. Give a healthy
+        // slot priority over one that needs to restart or back off.
+        if (slot.failures == 0) {
+            idle.addFirst(slot);
+        } else {
+            idle.addLast(slot);
+        }
     }
 
     /** The slot's worker, started anew if the old one is gone. */

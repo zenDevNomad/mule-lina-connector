@@ -235,4 +235,45 @@ import applyTax from lib::pricing
       <lina:script><![CDATA[1 to 100]]></lina:script>
     </lina:transform>
   </flow>
+
+  <flow name="override-vars">
+    <set-payload value="12" mimeType="application/json"/>
+    <lina:transform config-ref="lina-config" vars="#[{ currency: 'eur' }]" attributes="#[{ lang: 'de' }]">
+      <lina:script><![CDATA[{ currency: vars.currency, lang: attributes.lang }]]></lina:script>
+    </lina:transform>
+    <set-variable variableName="rawOutput" value="#[output java --- payload.^raw as String]"/>
+  </flow>
+
+  <flow name="fail-optional-input">
+    <set-payload value="not-a-number" mimeType="text/plain"/>
+    <lina:transform config-ref="lina-config" attributes="#[payload as Number]">
+      <lina:script><![CDATA[payload]]></lina:script>
+    </lina:transform>
+    <error-handler>
+      <on-error-continue type="ANY" logException="false">
+        <set-variable variableName="kind" value="#[error.errorType.namespace ++ ':' ++ error.errorType.identifier]"/>
+      </on-error-continue>
+    </error-handler>
+  </flow>
+
+  <flow name="fail-compile-override">
+    <set-payload value="not-a-number" mimeType="text/plain"/>
+    <lina:check config-ref="lina-config" scriptResource="lina/orders.lina" vars="#[payload as Number]" compileOnly="true" failOnError="false"/>
+    <error-handler>
+      <on-error-continue type="ANY" logException="false">
+        <set-variable variableName="kind" value="#[error.errorType.namespace ++ ':' ++ error.errorType.identifier]"/>
+      </on-error-continue>
+    </error-handler>
+  </flow>
+  <flow name="malformed-json-flow">
+    <set-payload value='[{"id":]' mimeType="application/json"/>
+    <lina:transform config-ref="lina-config">
+      <lina:script><![CDATA[payload map {id: $.id}]]></lina:script>
+    </lina:transform>
+    <error-handler>
+      <on-error-continue type="LINA:FORMAT_ERROR" logException="false">
+        <set-payload value="#[error.errorType.namespace ++ ':' ++ error.errorType.identifier]"/>
+      </on-error-continue>
+    </error-handler>
+  </flow>
 </mule>

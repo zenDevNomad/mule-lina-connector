@@ -74,7 +74,7 @@ public class MuleBenchmarks extends MuleArtifactFunctionalTestCase {
         }
 
         MediaType mediaType() {
-            if (input.endsWith(".csv")) return MediaType.parse("application/csv");
+            if (input.endsWith(".csv")) return MediaType.parse("application/csv; streaming=true");
             if (input.endsWith(".xml")) return MediaType.APPLICATION_XML;
             if (id.equals("json-stream")) return MediaType.parse("application/json; streaming=true");
             return MediaType.APPLICATION_JSON;

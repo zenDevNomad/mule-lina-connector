@@ -1,10 +1,11 @@
 {
-  "revision": "1a5882825a2cf91779d5ea412d0e3a0d573a5181",
+  "version": "0.2.0",
+  "revision": "a3039feff1a80dfb135e25e2a34c15846da21796",
   "sha256": {
-    "macos-aarch64/lina": "16690c1c9b321dcdce3ed6174cb67fb28049ee627636f3f2934400a3b5df7a02",
-    "macos-x86_64/lina": "429582f77b9da42edb7cd0be8b519c6a88a4d6e264c508f4267c300677dc0cea",
-    "linux-aarch64/lina": "3082293c2eea044b02ad306dae80b87b8558451cb76ffbf5f03274692826c7af",
-    "linux-x86_64/lina": "c90f445b30a16ba35c5b4382effe1a8bc2e7b8dd1bb74a8fe3c54768bbf91e1d",
-    "windows-x86_64/lina.exe": "25dbb504e7b10fcb128ac975de23ebd34d07246f6362734f475bc353f2314dbd"
+    "macos-aarch64/lina": "a86b4dfdba1976d76d5a9e876b2fa3579be348258f4fa399213bcd4ee3d1dbeb",
+    "macos-x86_64/lina": "5d3fcc74f8a8bc2b47d97a3c6084c035257bd458eaf15e9a48cc0b573f62e453",
+    "linux-aarch64/lina": "0d1e3c8e8d9e4171ae8b3b0210d257926d1c9a81510a822e3784006d8f4dee33",
+    "linux-x86_64/lina": "9bbeccbc522ab7f97bae282d75cb6318a15503541b07e45da102491742eac961",
+    "windows-x86_64/lina.exe": "78c635e733c901ad67c6b41f1a1a61d41b8add0e9ae78d8ef2b95cb902ce226b"
   }
 }

@@ -274,6 +274,9 @@ final class LinaMuleBridge {
                     LinaErrorType.FORMAT_ERROR);
         }
         if (value instanceof byte[] bytes) {
+            if (isJson(typedMediaType)) {
+                return nestedValue(bytes, typedMediaType);
+            }
             return Base64.getEncoder().encodeToString(bytes);
         }
         if (value instanceof ByteBuffer buffer) {
@@ -376,27 +379,34 @@ final class LinaMuleBridge {
     private static Object readRepeatableStreamValue(CursorStreamProvider provider, MediaType mediaType) {
         try (InputStream stream = provider.openCursor()) {
             byte[] bytes = stream.readNBytes(MAX_NESTED_STREAM_BYTES + 1);
-            if (bytes.length > MAX_NESTED_STREAM_BYTES) {
-                throw new ModuleException("Nested stream exceeds the 2 MiB limit. Pass large data as payload.",
-                        LinaErrorType.LIMIT_EXCEEDED);
-            }
-            String text = new String(bytes, mediaType == null ? StandardCharsets.UTF_8
-                    : mediaType.getCharset().orElse(StandardCharsets.UTF_8));
-            boolean json = mediaType != null && ("json".equalsIgnoreCase(mediaType.getSubType())
-                    || mediaType.getSubType().toLowerCase(Locale.ROOT).endsWith("+json"));
-            if (json || (resolveStructuredMediaType(mediaType) == null
-                    && "application/json".equals(sniffMediaType(bytes)))) {
-                try {
-                    return Json.parse(text);
-                } catch (Json.ParseException e) {
-                    throw new ModuleException("Invalid JSON in a nested stream: " + e.getMessage(),
-                            LinaErrorType.FORMAT_ERROR, e);
-                }
-            }
-            return text;
+            return nestedValue(bytes, mediaType);
         } catch (IOException e) {
             throw new ModuleException("Failed to read a nested stream: " + e.getMessage(), LinaErrorType.BACKEND, e);
         }
+    }
+
+    static boolean isJson(MediaType mediaType) {
+        return mediaType != null && ("json".equalsIgnoreCase(mediaType.getSubType())
+                || mediaType.getSubType().toLowerCase(Locale.ROOT).endsWith("+json"));
+    }
+
+    private static Object nestedValue(byte[] bytes, MediaType mediaType) {
+        if (bytes.length > MAX_NESTED_STREAM_BYTES) {
+            throw new ModuleException("Nested stream exceeds the 2 MiB limit. Pass large data as payload.",
+                    LinaErrorType.LIMIT_EXCEEDED);
+        }
+        String text = new String(bytes, mediaType == null ? StandardCharsets.UTF_8
+                : mediaType.getCharset().orElse(StandardCharsets.UTF_8));
+        if (isJson(mediaType) || (resolveStructuredMediaType(mediaType) == null
+                && "application/json".equals(sniffMediaType(bytes)))) {
+            try {
+                return Json.parse(text);
+            } catch (Json.ParseException e) {
+                throw new ModuleException("Invalid JSON in a nested stream: " + e.getMessage(),
+                        LinaErrorType.FORMAT_ERROR, e);
+            }
+        }
+        return text;
     }
 
     private static byte[] readAllBytes(String inputName, InputStream stream) {
@@ -438,7 +448,7 @@ final class LinaMuleBridge {
 
         ThresholdOutputStream(int thresholdBytes) {
             this.thresholdBytes = thresholdBytes;
-            this.memory = new ByteArrayOutputStream(Math.min(thresholdBytes, 8192));
+            this.memory = new ByteArrayOutputStream(Math.min(thresholdBytes, 512));
         }
 
         @Override
@@ -476,7 +486,7 @@ final class LinaMuleBridge {
             return totalBytes;
         }
 
-        InputStream toInputStream() throws IOException {
+        Object takeResult(boolean requireStream) throws IOException {
             if (fileOut != null) {
                 fileOut.close();
                 fileOut = null;
@@ -484,7 +494,8 @@ final class LinaMuleBridge {
                 spillFile = null;
                 return stream;
             }
-            return new ByteArrayInputStream(memory.toByteArray());
+            byte[] bytes = memory.toByteArray();
+            return requireStream ? new ByteArrayInputStream(bytes) : bytes;
         }
 
         @Override

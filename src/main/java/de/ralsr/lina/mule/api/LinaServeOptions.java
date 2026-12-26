@@ -24,12 +24,12 @@ public class LinaServeOptions {
     private String serveBinary;
 
     @Parameter
-    @Optional(defaultValue = "4")
+    @Optional
     @DisplayName("Worker Pool Size")
-    @Summary("Number of process-isolated native 'lina serve' worker processes.")
+    @Summary("Number of isolated 'lina serve' processes. By default, one per two available processors, rounded up and bounded between four and six.")
     @Example("4")
     @Placement(tab = TAB, order = 2)
-    private int servePoolSize = 4;
+    private Integer servePoolSize;
 
     @Parameter
     @Optional(defaultValue = "30000")
@@ -71,7 +71,13 @@ public class LinaServeOptions {
     }
 
     public int getServePoolSize() {
-        return servePoolSize;
+        return servePoolSize != null ? servePoolSize : defaultPoolSize(Runtime.getRuntime().availableProcessors());
+    }
+
+    static int defaultPoolSize(int processors) {
+        // Keep capacity for mixed requests on small hosts. On larger hosts
+        // leave CPU for Mule and cap the memory cost per configuration.
+        return Math.max(4, Math.min(6, (processors + 1) / 2));
     }
 
     public void setServePoolSize(int servePoolSize) {

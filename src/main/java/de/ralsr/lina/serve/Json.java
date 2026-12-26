@@ -2,6 +2,7 @@ package de.ralsr.lina.serve;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -47,6 +48,18 @@ public final class Json {
         StringBuilder out = new StringBuilder();
         write(out, value, 0);
         return out.toString();
+    }
+
+    /** The part of a JSON-RPC request after its numeric id. */
+    static byte[] requestSuffix(String method, Map<String, Object> params) {
+        StringBuilder out = new StringBuilder(256);
+        out.append(",\"method\":");
+        string(out, method);
+        if (params != null) {
+            out.append(",\"params\":");
+            write(out, params, 1);
+        }
+        return out.append('}').toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private static void write(StringBuilder out, Object value, int depth) {

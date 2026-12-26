@@ -21,7 +21,7 @@ final class LinaScriptPreparer {
 
     private LinaScriptPreparer() {}
 
-    record PreparedScript(String source, String scriptName, String cacheKey) {}
+    record PreparedScript(String source, String scriptName) {}
 
     /**
      * Resolves either an inline script or a classpath resource, then applies
@@ -58,30 +58,28 @@ final class LinaScriptPreparer {
         }
 
         String prepared = applyDirectives(rawSource, outputMediaTypeOverride, languageOptions);
-        String cacheKey = scriptName + "\u0000" + prepared;
-        return new PreparedScript(prepared, scriptName, cacheKey);
+        return new PreparedScript(prepared, scriptName);
     }
 
     static String applyDirectives(
             String rawSource,
             String outputMediaTypeOverride,
             LinaLanguageOptions languageOptions) {
-        String normalized = rawSource.replace("\r\n", "\n");
-        String version = nonBlank(languageOptions != null ? languageOptions.getLanguageVersion() : null, "0.1");
-        String defaultMime = nonBlank(
-                languageOptions != null ? languageOptions.getDefaultOutputMediaType() : null,
-                "application/json");
+        String normalized = rawSource.indexOf('\r') < 0 ? rawSource : rawSource.replace("\r\n", "\n");
         boolean autoHeader = languageOptions == null || languageOptions.isAutoHeader();
         String overrideMime = outputMediaTypeOverride != null && !outputMediaTypeOverride.isBlank()
                 ? outputMediaTypeOverride.trim()
                 : null;
 
+        // The common complete inline script needs neither a matcher nor a rebuilt header.
+        if (overrideMime == null && (!autoHeader || normalized.contains("\n---\n"))) {
+            return normalized;
+        }
         Matcher sep = SEPARATOR_LINE.matcher(normalized);
         if (!sep.find()) {
-            if (!autoHeader && overrideMime == null) {
-                return normalized;
-            }
-            String effectiveMime = overrideMime != null ? overrideMime : defaultMime;
+            String version = nonBlank(languageOptions != null ? languageOptions.getLanguageVersion() : null, "0.1");
+            String effectiveMime = overrideMime != null ? overrideMime : nonBlank(
+                    languageOptions != null ? languageOptions.getDefaultOutputMediaType() : null, "application/json");
             return "%lina " + version + "\noutput " + effectiveMime + "\n---\n" + normalized;
         }
 
